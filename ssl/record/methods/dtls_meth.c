@@ -140,8 +140,9 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
     size_t mac_size = 0;
     size_t rechdrsize = dtls_get_rec_header_size(rl->packet[0]);
     unsigned char md[EVP_MAX_MD_SIZE];
-    SSL_MAC_BUF macbuf = { NULL, 0 };
+    unsigned char *macbuf = NULL;
     int ret = 0;
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     rr = &rl->rrec[0];
 
@@ -190,16 +191,20 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
         unsigned char *mac;
 
         if (rr->orig_len < mac_size) {
-            RLAYERfatal(rl, SSL_AD_DECODE_ERROR, SSL_R_LENGTH_TOO_SHORT);
-            return 0;
+            rr->length = 0;
+            rl->packet_length = 0;
+            goto end;
         }
         rr->length -= mac_size;
         mac = rr->data + rr->length;
         i = rl->funcs->mac(rl, rr, md, 0 /* not send */);
-        if (i == 0 || CRYPTO_memcmp(md, mac, (size_t)mac_size) != 0) {
-            RLAYERfatal(rl, SSL_AD_BAD_RECORD_MAC,
-                SSL_R_DECRYPTION_FAILED_OR_BAD_RECORD_MAC);
+        if (i == 0) {
+            RLAYERfatal(rl, SSL_AD_INTERNAL_ERROR, ERR_R_EVP_LIB);
             return 0;
+        } else if (CRYPTO_memcmp(md, mac, (size_t)mac_size) != 0) {
+            rr->length = 0;
+            rl->packet_length = 0;
+            goto end;
         }
         /*
          * We've handled the mac now - there is no MAC inside the encrypted
@@ -213,7 +218,7 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
      * bad packets are just ignored, and we don't want to leave stray
      * errors in the queue from processing bogus junk that we ignored.
      */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     enc_err = rl->funcs->cipher(rl, rr, 1, 0, &macbuf, mac_size);
 
     /*-
@@ -223,7 +228,7 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
      *    1: Success or MTE decryption failed (MAC will be randomised)
      */
     if (enc_err == 0) {
-        ERR_pop_to_mark();
+        ERR_HANDLE_pop_to_mark(&hdl);
         if (rl->alert != SSL_AD_NO_ALERT) {
             /* RLAYERfatal() already called */
             goto end;
@@ -233,7 +238,7 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
         rl->packet_length = 0;
         goto end;
     }
-    ERR_clear_last_mark();
+    ERR_HANDLE_clear_last_mark(&hdl);
     OSSL_TRACE_BEGIN(TLS)
     {
         BIO_printf(trc_out, "dec %zd\n", rr->length);
@@ -248,8 +253,8 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
         /* rl->md_ctx != NULL => mac_size != -1 */
 
         i = rl->funcs->mac(rl, rr, md, 0 /* not send */);
-        if (i == 0 || macbuf.mac == NULL
-            || CRYPTO_memcmp(md, macbuf.mac, mac_size) != 0)
+        if (i == 0 || macbuf == NULL
+            || CRYPTO_memcmp(md, macbuf, mac_size) != 0)
             enc_err = 0;
         if (rr->length > SSL3_RT_MAX_COMPRESSED_LENGTH + mac_size)
             enc_err = 0;
@@ -302,8 +307,6 @@ static int dtls_process_record(OSSL_RECORD_LAYER *rl, DTLS_BITMAP *bitmap)
 
     ret = 1;
 end:
-    if (macbuf.alloced)
-        OPENSSL_free(macbuf.mac);
     return ret;
 }
 
@@ -327,9 +330,9 @@ static int dtls_rlayer_buffer_record(OSSL_RECORD_LAYER *rl, struct pqueue_st *qu
     }
 
     /*
-     * Take a copy of just this record's on-wire bytes (header + ciphertext)
-     * rather than the whole (much larger) read buffer. The live rl->rbuf is
-     * left untouched and continues to be used for subsequent reads.
+     * Take a copy of just this record's on-wire bytes (header + ciphertext).
+     * rl->rbuf is left untouched and continues to be used for subsequent
+     * reads.
      */
     rdata->packet_length = rl->packet_length;
     rdata->packet = OPENSSL_memdup(rl->packet, rl->packet_length);
@@ -453,6 +456,54 @@ uint64_t dtls13_reconstruct_seq_num(uint64_t max_seq_num, uint64_t truncated,
     return best;
 }
 
+/*
+ * Epoch 2 is always the fixed DTLS 1.3 handshake epoch: no compliant peer
+ * ever sends application data there (unlike epoch 1's early data). A record
+ * that only authenticates because of that epoch's retained keys must never
+ * be delivered as application data -- retained *application* epochs (3+,
+ * from KeyUpdate recovery) are unaffected, since they can legitimately
+ * carry reordered application traffic.
+ */
+int dtls_prev_epoch_allows_type(const OSSL_RECORD_LAYER *crypto_rl, int type)
+{
+    return !(crypto_rl->epoch == 2 && type == SSL3_RT_APPLICATION_DATA);
+}
+
+/*
+ * In DTLS 1.3 only the hello handshake messages are sent unprotected. Once
+ * they are done, the read layer stays in epoch 0 until the peer's first
+ * epoch 2 record arrives. libssl marks this phase by allowing plaintext
+ * alerts. Only alerts and ACKs may arrive unprotected in this phase;
+ * dtls_process_ack() checks the epoch authority of each ACK entry.
+ */
+static int dtls13_plaintext_allows_type(const OSSL_RECORD_LAYER *rl, int type)
+{
+    return rl->version != DTLS1_3_VERSION
+        || rl->epoch != 0
+        || !rl->allow_plain_alerts
+        || type == SSL3_RT_ALERT
+        || (type == SSL3_RT_ACK && rl->role == OSSL_RECORD_ROLE_SERVER);
+}
+
+/* Consume a discarded record's body so following records stay framed */
+static void dtls_discard_record_body(OSSL_RECORD_LAYER *rl, TLS_RL_RECORD *rr,
+    size_t reclen, size_t hdrlen)
+{
+    size_t already = rl->packet_length - hdrlen, more, nread = 0;
+
+    if (reclen > already) {
+        more = reclen - already;
+        /* For DTLS read_n() consumes at most the rest of the datagram */
+        (void)rl->funcs->read_n(rl, more, more, 1, 1, &nread);
+    } else {
+        /* Give back over-read bytes belonging to the next record */
+        rl->rbuf.left += already - reclen;
+        rl->rbuf.offset -= already - reclen;
+    }
+    rr->length = 0;
+    rl->packet_length = 0;
+}
+
 /*-
  * Call this to get a new input record.
  * It will return <= 0 if more data is needed, normally due to an error
@@ -474,6 +525,7 @@ int dtls_get_more_records(OSSL_RECORD_LAYER *rl)
     size_t rechdrlen = 0;
     size_t recseqnumoffs = 0;
     int buffered_record = 0;
+    OSSL_RECORD_LAYER *crypto_rl;
 
     rl->num_recs = 0;
     rl->curr_rec = 0;
@@ -489,6 +541,7 @@ int dtls_get_more_records(OSSL_RECORD_LAYER *rl)
     }
 
 again:
+    crypto_rl = rl;
     memset(recseqnum, 0, sizeof(recseqnum));
 
     /* get something from the wire */
@@ -552,9 +605,10 @@ again:
             && rr->type != SSL3_RT_HANDSHAKE
             && rr->type != SSL3_RT_ACK
             && !DTLS13_UNI_HDR_FIX_BITS_IS_SET(rr->type)) {
-            /* Silently discard */
+            /* Silently discard; the record length is unknown so drop it all */
             rr->length = 0;
             rl->packet_length = 0;
+            rl->rbuf.left = 0;
             goto again;
         }
 
@@ -589,8 +643,10 @@ again:
                  */
                 || (lbitisset ? !PACKET_get_net_2(&dtlsrecord, &length)
                               : (length = (unsigned int)TLS_BUFFER_get_len(&rl->rbuf)) > 0)) {
+                /* The record length is unknown so drop the whole datagram */
                 rr->length = 0;
                 rl->packet_length = 0;
+                rl->rbuf.left = 0;
                 goto again;
             }
 
@@ -607,9 +663,21 @@ again:
                  */
                 if (eebits == 2 && (epoch64 == 1 || epoch64 == 0)) {
                     epoch64 = 2;
+                } else if (rl->prev_epoch_rl != NULL
+                    && (rl->prev_epoch_rl->epoch
+                           & DTLS13_UNI_HDR_EPOCH_BITS_MASK)
+                        == eebits) {
+                    /*
+                     * This may be a retransmission at the epoch we have just
+                     * moved on from, sent because the ACK we gave it was
+                     * lost. Authenticate it with that epoch's own retained
+                     * keys and replay window instead of dropping it.
+                     */
+                    epoch64 = rl->prev_epoch_rl->epoch;
+                    crypto_rl = rl->prev_epoch_rl;
                 } else {
-                    rr->length = 0;
-                    rl->packet_length = 0;
+                    dtls_discard_record_body(rl, rr, length,
+                        (size_t)(PACKET_data(&dtlsrecord) - rl->packet));
                     goto again;
                 }
             }
@@ -618,8 +686,10 @@ again:
                 || !PACKET_get_net_2(&dtlsrecord, &epoch)
                 || !PACKET_copy_bytes(&dtlsrecord, recseqnum, 6)
                 || !PACKET_get_net_2(&dtlsrecord, &length)) {
+                /* The record length is unknown so drop the whole datagram */
                 rr->length = 0;
                 rl->packet_length = 0;
+                rl->rbuf.left = 0;
                 goto again;
             }
             epoch64 = epoch;
@@ -646,23 +716,20 @@ again:
                 && rl->version == DTLS1_3_VERSION)) {
             if (rr->rec_version != rl->version) {
                 /* unexpected version, silently discard */
-                rr->length = 0;
-                rl->packet_length = 0;
+                dtls_discard_record_body(rl, rr, rr->length, rechdrlen);
                 goto again;
             }
         }
 
         if (rr->rec_version >> 8 != (rl->version == DTLS_ANY_VERSION ? DTLS1_VERSION_MAJOR : rl->version >> 8)) {
             /* wrong version, silently discard record */
-            rr->length = 0;
-            rl->packet_length = 0;
+            dtls_discard_record_body(rl, rr, rr->length, rechdrlen);
             goto again;
         }
 
         if (rr->length > SSL3_RT_MAX_ENCRYPTED_LENGTH) {
             /* record too long, silently discard it */
-            rr->length = 0;
-            rl->packet_length = 0;
+            dtls_discard_record_body(rl, rr, rr->length, rechdrlen);
             goto again;
         }
 
@@ -672,8 +739,7 @@ again:
          */
         if (rr->length > rl->max_frag_len + SSL3_RT_MAX_ENCRYPTED_OVERHEAD) {
             /* record too long, silently discard it */
-            rr->length = 0;
-            rl->packet_length = 0;
+            dtls_discard_record_body(rl, rr, rr->length, rechdrlen);
             goto again;
         }
 
@@ -726,9 +792,9 @@ again:
         && rl->version == DTLS1_3_VERSION
         && !(rl->in_init && rl->epoch == 0)
         && ((rl->packet_length < rechdrlen + DTLS13_CIPHERTEXT_MINSIZE)
-            || (rl->sn_enc_ctx == NULL && rl->mac_ctx == NULL)
-            || (rl->sn_enc_ctx != NULL
-                && !dtls_crypt_sequence_number(rl->sn_enc_ctx,
+            || (crypto_rl->sn_enc_ctx == NULL && crypto_rl->mac_ctx == NULL)
+            || (crypto_rl->sn_enc_ctx != NULL
+                && !dtls_crypt_sequence_number(crypto_rl->sn_enc_ctx,
                     recseqnum + recseqnumoffs,
                     recseqnumlen,
                     rl->packet + rechdrlen)))) {
@@ -738,7 +804,7 @@ again:
         goto again;
     }
 
-    if (rl->version == DTLS1_3_VERSION && rr->epoch == rl->epoch
+    if (rl->version == DTLS1_3_VERSION && rr->epoch == crypto_rl->epoch
         && DTLS13_UNI_HDR_FIX_BITS_IS_SET(rr->type)) {
         /* Reconstruct current-epoch unified records using its replay window. */
         uint64_t truncated = 0;
@@ -753,7 +819,7 @@ again:
         for (i = 0; i < recseqnumlen; i++)
             truncated = (truncated << 8) | recseqnum[recseqnumoffs + i];
 
-        rl->sequence = dtls13_reconstruct_seq_num(rl->bitmap.max_seq_num,
+        crypto_rl->sequence = dtls13_reconstruct_seq_num(crypto_rl->bitmap.max_seq_num,
             truncated, recseqnumlen);
     } else {
         /*
@@ -770,7 +836,7 @@ again:
     }
 
     /* match epochs.  NULL means the packet is dropped on the floor */
-    bitmap = dtls_get_bitmap(rl, rr, &is_next_epoch);
+    bitmap = dtls_get_bitmap(crypto_rl, rr, &is_next_epoch);
     if (bitmap == NULL && !is_next_epoch) {
         rr->length = 0;
         rl->packet_length = 0; /* dump this record */
@@ -823,12 +889,35 @@ again:
         goto again;
     }
 
+    /*
+     * Reject forbidden epoch 0 records before they can update the replay
+     * bitmap. Next epoch records have already been buffered above, so their
+     * unified headers aren't interpreted as plaintext content types here.
+     */
+    if (!dtls13_plaintext_allows_type(rl, rr->type)) {
+        rr->length = 0;
+        rl->packet_length = 0;
+        goto again;
+    }
+
+    /*
+     * dtls_record_replay_check() and dtls_process_record() read and write
+     * whichever OSSL_RECORD_LAYER they are passed, not rr. When crypto_rl is
+     * the retained previous epoch, seed its record slot from rr so they
+     * have this record's data to work with; a no-op when crypto_rl == rl.
+     */
+    if (crypto_rl != rl) {
+        crypto_rl->packet = rl->packet;
+        crypto_rl->packet_length = rl->packet_length;
+        crypto_rl->rrec[0] = *rr;
+    }
+
 #ifndef OPENSSL_NO_SCTP
     /* Only do replay check if no SCTP bio (also check for NULL bio) */
     if (rl->bio == NULL || !BIO_dgram_is_sctp(rl->bio)) {
 #endif
         /* Check whether this is a repeat, or aged record. */
-        if (!dtls_record_replay_check(rl, bitmap)) {
+        if (!dtls_record_replay_check(crypto_rl, bitmap)) {
             rr->length = 0;
             rl->packet_length = 0; /* dump this record */
             goto again; /* get another record */
@@ -841,9 +930,10 @@ again:
     if (rr->length == 0)
         goto again;
 
-    if (!dtls_process_record(rl, bitmap)) {
-        if (rl->alert != SSL_AD_NO_ALERT) {
+    if (!dtls_process_record(crypto_rl, bitmap)) {
+        if (crypto_rl->alert != SSL_AD_NO_ALERT) {
             /* dtls_process_record() called RLAYERfatal */
+            rl->alert = crypto_rl->alert;
             return OSSL_RECORD_RETURN_FATAL;
         }
         rr->length = 0;
@@ -851,9 +941,20 @@ again:
         goto again; /* get another record */
     }
 
+    if (crypto_rl != rl) {
+        *rr = crypto_rl->rrec[0];
+        rl->packet_length = 0;
+    }
+
     if (rl->funcs->post_process_record && !rl->funcs->post_process_record(rl, rr)) {
         /* RLAYERfatal already called */
         return OSSL_RECORD_RETURN_FATAL;
+    }
+
+    /* rr->type is only decoded after post_process_record() above. */
+    if (crypto_rl != rl && !dtls_prev_epoch_allows_type(crypto_rl, rr->type)) {
+        rr->length = 0;
+        goto again;
     }
 
     if (rr->length == 0) {
@@ -866,22 +967,23 @@ again:
     return OSSL_RECORD_RETURN_SUCCESS;
 }
 
-static int dtls_free(OSSL_RECORD_LAYER *rl)
+/*
+ * Push any unread buffered bytes and any records already buffered in
+ * unprocessed_rcds (see is_next_epoch in dtls_get_more_records()) forward
+ * into rl->next, so a pending handshake epoch transition still completes.
+ * Must run when rl stops being the active read layer, not deferred until
+ * it is eventually freed -- see dtls_free() and dtls_set_prev_epoch_rl().
+ */
+static int dtls_forward_pending_records(OSSL_RECORD_LAYER *rl)
 {
-    TLS_BUFFER *rbuf;
+    TLS_BUFFER *rbuf = &rl->rbuf;
     size_t left, written;
     pitem *item;
     DTLS_RLAYER_RECORD_DATA *rdata;
     int ret = 1;
 
-    rbuf = &rl->rbuf;
-
     left = rbuf->left;
     if (left > 0) {
-        /*
-         * This record layer is closing but we still have data left in our
-         * buffer. It must be destined for the next epoch - so push it there.
-         */
         ret = BIO_write_ex(rl->next, rbuf->buf + rbuf->offset, left, &written);
         rbuf->left = 0;
     }
@@ -889,7 +991,6 @@ static int dtls_free(OSSL_RECORD_LAYER *rl)
     while ((item = pqueue_pop(&rl->unprocessed_rcds)) != NULL) {
         rdata = (DTLS_RLAYER_RECORD_DATA *)item->data;
 
-        /* Push to the next record layer */
         ret &= BIO_write_ex(rl->next, rdata->packet, rdata->packet_length,
             &written);
         OPENSSL_free(rdata->packet);
@@ -897,7 +998,45 @@ static int dtls_free(OSSL_RECORD_LAYER *rl)
         pitem_free(item);
     }
 
+    return ret;
+}
+
+static int dtls_free(OSSL_RECORD_LAYER *rl)
+{
+    int ret = dtls_forward_pending_records(rl);
+
+    if (rl->prev_epoch_rl != NULL) {
+        ret &= dtls_free(rl->prev_epoch_rl);
+        rl->prev_epoch_rl = NULL;
+    }
+
     return tls_free(rl) && ret;
+}
+
+/*
+ * Take ownership of the previous record layer, just superseded by the
+ * record layer, instead of the caller freeing it.
+ */
+static int dtls_set_prev_epoch_rl(OSSL_RECORD_LAYER *rl, OSSL_RECORD_LAYER *prev)
+{
+    int ret = dtls_forward_pending_records(prev);
+
+    if (prev->prev_epoch_rl != NULL) {
+        ret &= dtls_free(prev->prev_epoch_rl);
+        prev->prev_epoch_rl = NULL;
+    }
+
+    /*
+     * prev's own read buffer is never used again: authenticating a
+     * retransmission at this epoch reuses the active layer's packet buffer
+     * (see the crypto_rl handling in dtls_get_more_records()). Release it
+     * now instead of leaving it allocated until the whole layer chain is
+     * torn down or the caller happens to call SSL_free_buffers().
+     */
+    ret &= tls_release_read_buffer(prev);
+
+    rl->prev_epoch_rl = prev;
+    return ret;
 }
 
 static int
@@ -1155,5 +1294,6 @@ const OSSL_RECORD_METHOD ossl_dtls_record_method = {
     dtls_set_curr_mtu,
     dtls_unprocessed_records,
     tls_alloc_buffers,
-    tls_free_buffers
+    tls_free_buffers,
+    dtls_set_prev_epoch_rl
 };

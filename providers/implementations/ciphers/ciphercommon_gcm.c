@@ -15,6 +15,7 @@
 #include "prov/ciphercommon_gcm.h"
 #include "prov/providercommon.h"
 #include "prov/provider_ctx.h"
+#include "fips/fipsindicator.h"
 
 #include "providers/implementations/ciphers/ciphercommon_gcm.inc"
 
@@ -27,6 +28,14 @@ static int gcm_cipher_internal(PROV_GCM_CTX *ctx, unsigned char *out,
     size_t *padlen, const unsigned char *in,
     size_t len);
 static int on_preupdate_generate_iv(PROV_GCM_CTX *ctx);
+
+#ifdef FIPS_MODULE
+static int gcm_fips_taglen_approved(size_t taglen)
+{
+    return taglen == UNINITIALISED_SIZET || taglen == 4 || taglen == 8
+        || (taglen >= 12 && taglen <= GCM_TAG_MAX_SIZE);
+}
+#endif
 
 /*
  * Called from EVP_CipherInit when there is currently no context via
@@ -58,6 +67,7 @@ static int gcm_init(void *vctx, const unsigned char *key, size_t keylen,
         return 0;
 
     ctx->enc = enc;
+    ctx->unapproved = 0;
 
     if (iv != NULL) {
         if (ivlen == 0 || ivlen > sizeof(ctx->iv)) {
@@ -68,6 +78,7 @@ static int gcm_init(void *vctx, const unsigned char *key, size_t keylen,
         ctx->ivlen = ivlen;
         memcpy(ctx->iv, iv, ivlen);
         ctx->iv_state = IV_STATE_BUFFERED;
+        ctx->iv_advanced = 0;
     }
 
     if (key != NULL) {
@@ -78,6 +89,15 @@ static int gcm_init(void *vctx, const unsigned char *key, size_t keylen,
         if (!ctx->hw->setkey(ctx, key, ctx->keylen))
             return 0;
         ctx->tls_enc_records = 0;
+        /*
+         * A new key resets the GCM128 context (Yi, EK0, Xi), so an IV that
+         * was already applied is applied again. If the IV came from the IV
+         * generator, ctx->iv already holds the next IV, so the IV is marked
+         * as used and a new one must be generated or set.
+         */
+        if (iv == NULL && ctx->iv_state == IV_STATE_COPIED)
+            ctx->iv_state = ctx->iv_advanced ? IV_STATE_FINISHED
+                                             : IV_STATE_BUFFERED;
     }
     return ossl_gcm_set_ctx_params(ctx, params);
 }
@@ -127,6 +147,7 @@ static int getivgen(PROV_GCM_CTX *ctx, unsigned char *out, size_t olen)
      */
     ctr64_inc(ctx->iv + ctx->ivlen - 8);
     ctx->iv_state = IV_STATE_COPIED;
+    ctx->iv_advanced = 1;
     return 1;
 }
 
@@ -137,10 +158,14 @@ static int setivinv(PROV_GCM_CTX *ctx, unsigned char *in, size_t inl)
         || ctx->enc)
         return 0;
 
+    if (inl == 0 || inl > ctx->ivlen)
+        return 0;
+
     memcpy(ctx->iv + ctx->ivlen - inl, in, inl);
     if (!ctx->hw->setiv(ctx, ctx->iv, ctx->ivlen))
         return 0;
     ctx->iv_state = IV_STATE_COPIED;
+    ctx->iv_advanced = 0;
     return 1;
 }
 
@@ -232,6 +257,10 @@ int ossl_gcm_get_ctx_params(void *vctx, OSSL_PARAM params[])
             ERR_raise(ERR_LIB_PROV, PROV_R_FAILED_TO_SET_PARAMETER);
             return 0;
         }
+#if defined(FIPS_MODULE)
+        if (!gcm_fips_taglen_approved(sz))
+            ctx->unapproved = 1;
+#endif /* defined(FIPS_MODULE) */
     }
 
     if (p.ivgen != NULL)
@@ -241,6 +270,18 @@ int ossl_gcm_get_ctx_params(void *vctx, OSSL_PARAM params[])
             return 0;
 
     if (p.gen != NULL && !OSSL_PARAM_set_uint(p.gen, ctx->iv_gen_rand))
+        return 0;
+
+    /*
+     * Externally supplied IVs are permitted but not approved for encryption.
+     * Approved tag lengths are 4, 8, and 12 through 16 bytes.
+     * For encryption, retrieving the tag at an unapproved length makes the
+     * operation unapproved.
+     */
+    if (!OSSL_FIPS_IND_GET_PARAM_CONDITIONAL(p.ind,
+            (!ctx->enc || ctx->iv_gen_rand)
+                && gcm_fips_taglen_approved(ctx->taglen)
+                && !ctx->unapproved))
         return 0;
 
     return 1;
@@ -255,6 +296,7 @@ const OSSL_PARAM *ossl_gcm_settable_ctx_params(
 int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM params[])
 {
     PROV_GCM_CTX *ctx = (PROV_GCM_CTX *)vctx;
+    uint8_t tag[EVP_GCM_TLS_TAG_LEN];
     size_t sz;
     void *vp;
     struct ossl_cipher_gcm_set_ctx_params_st p;
@@ -263,8 +305,8 @@ int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM params[])
         return 0;
 
     if (p.tag != NULL) {
-        vp = ctx->buf;
-        if (!OSSL_PARAM_get_octet_string(p.tag, &vp, EVP_GCM_TLS_TAG_LEN, &sz)) {
+        vp = tag;
+        if (!OSSL_PARAM_get_octet_string(p.tag, &vp, sizeof(tag), &sz)) {
             ERR_raise(ERR_LIB_PROV, PROV_R_FAILED_TO_GET_PARAMETER);
             return 0;
         }
@@ -276,6 +318,7 @@ int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM params[])
             ERR_raise(ERR_LIB_PROV, PROV_R_INVALID_TAG);
             return 0;
         }
+        memcpy(ctx->buf, tag, sz);
         ctx->taglen = sz;
     }
 
@@ -339,15 +382,18 @@ int ossl_gcm_stream_update(void *vctx, unsigned char *out, size_t *outl,
         return 1;
     }
 
+    if (in == NULL) {
+        ERR_raise(ERR_LIB_PROV, ERR_R_PASSED_NULL_PARAMETER);
+        return 0;
+    }
+
     if (outsize < inl) {
         ERR_raise(ERR_LIB_PROV, PROV_R_OUTPUT_BUFFER_TOO_SMALL);
         return 0;
     }
 
-    if (gcm_cipher_internal(ctx, out, outl, in, inl) <= 0) {
-        ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
+    if (gcm_cipher_internal(ctx, out, outl, in, inl) <= 0)
         return 0;
-    }
     return 1;
 }
 
@@ -409,6 +455,7 @@ static int gcm_iv_generate(PROV_GCM_CTX *ctx, int offset)
     if (RAND_bytes_ex(ctx->libctx, ctx->iv + offset, sz, 0) <= 0)
         return 0;
     ctx->iv_state = IV_STATE_BUFFERED;
+    ctx->iv_advanced = 0;
     ctx->iv_gen_rand = 1;
     return 1;
 }
@@ -428,6 +475,7 @@ static int on_preupdate_generate_iv(PROV_GCM_CTX *ctx)
     return 1;
 }
 
+/* returns 1 on success, 0 on failure with a reason on the error queue */
 static int gcm_cipher_internal(PROV_GCM_CTX *ctx, unsigned char *out,
     size_t *padlen, const unsigned char *in,
     size_t len)
@@ -439,8 +487,10 @@ static int gcm_cipher_internal(PROV_GCM_CTX *ctx, unsigned char *out,
     if (ctx->tls_aad_len != UNINITIALISED_SIZET)
         return gcm_tls_cipher(ctx, out, padlen, in, len);
 
-    if (!ctx->key_set || ctx->iv_state == IV_STATE_FINISHED)
+    if (ctx->key_set == 0 || ctx->iv_state == IV_STATE_FINISHED) {
+        ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
         goto err;
+    }
 
     /*
      * FIPS requires generation of AES-GCM IV's inside the FIPS module.
@@ -449,25 +499,42 @@ static int gcm_cipher_internal(PROV_GCM_CTX *ctx, unsigned char *out,
      * where setting the IV externally is the only option available.
      */
     if (ctx->iv_state == IV_STATE_UNINITIALISED) {
-        if (!ctx->enc || !gcm_iv_generate(ctx, 0))
+        if (ctx->enc == 0 || gcm_iv_generate(ctx, 0) == 0) {
+            ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
             goto err;
+        }
     }
 
     if (ctx->iv_state == IV_STATE_BUFFERED) {
-        if (!hw->setiv(ctx, ctx->iv, ctx->ivlen))
+        if (hw->setiv(ctx, ctx->iv, ctx->ivlen) == 0) {
+            ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
             goto err;
+        }
         ctx->iv_state = IV_STATE_COPIED;
     }
 
     if (in != NULL) {
+        /* An empty payload must leave a partial AAD block pending. */
+        if (out != NULL && len == 0)
+            goto finish;
         /*  The input is AAD if out is NULL */
         if (out == NULL) {
-            if (!hw->aadupdate(ctx, in, len))
+            int rv_aad = hw->aadupdate(ctx, in, len);
+
+            if (rv_aad == -2) { /* AAD after payload */
+                ERR_raise(ERR_LIB_PROV, PROV_R_UPDATE_CALL_OUT_OF_ORDER);
                 goto err;
+            }
+            if (rv_aad <= 0) { /* AAD length overflow or other failure */
+                ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
+                goto err;
+            }
         } else {
             /* The input is ciphertext OR plaintext */
-            if (!hw->cipherupdate(ctx, in, len, out))
+            if (hw->cipherupdate(ctx, in, len, out) == 0) {
+                ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
                 goto err;
+            }
         }
     } else {
         /* The tag must be set before actually decrypting data */
@@ -478,6 +545,8 @@ static int gcm_cipher_internal(PROV_GCM_CTX *ctx, unsigned char *out,
         if (hw->cipherfinal(ctx, ctx->buf) == 0) {
             if (ctx->enc == 0)
                 ERR_raise(ERR_LIB_PROV, PROV_R_BAD_DECRYPT);
+            else
+                ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
             goto err;
         }
         ctx->iv_state = IV_STATE_FINISHED; /* Don't reuse the IV */
@@ -528,8 +597,10 @@ static int gcm_tls_iv_set_fixed(PROV_GCM_CTX *ctx, unsigned char *iv,
     /* Special case: -1 length restores whole IV */
     if (len == (size_t)-1) {
         memcpy(ctx->iv, iv, ctx->ivlen);
+        ctx->iv_gen_rand = 0;
         ctx->iv_gen = 1;
         ctx->iv_state = IV_STATE_BUFFERED;
+        ctx->iv_advanced = 0;
         return 1;
     }
     /* Fixed field must be at least 4 bytes and invocation field at least 8 */
@@ -546,6 +617,7 @@ static int gcm_tls_iv_set_fixed(PROV_GCM_CTX *ctx, unsigned char *iv,
     }
     ctx->iv_gen = 1;
     ctx->iv_state = IV_STATE_BUFFERED;
+    ctx->iv_advanced = 0;
     return 1;
 }
 
@@ -563,12 +635,16 @@ static int gcm_tls_cipher(PROV_GCM_CTX *ctx, unsigned char *out, size_t *padlen,
     size_t plen = 0;
     unsigned char *tag = NULL;
 
-    if (!ossl_prov_is_running() || !ctx->key_set)
+    if (ossl_prov_is_running() == 0 || ctx->key_set == 0) {
+        ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
         goto err;
+    }
 
     /* Encrypt/decrypt must be performed in place */
-    if (out != in || len < (EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN))
+    if (out != in || len < (EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN)) {
+        ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
         goto err;
+    }
 
     /*
      * Check for too many keys as per FIPS 140-2 IG A.5 "Key/IV Pair Uniqueness
@@ -586,11 +662,15 @@ static int gcm_tls_cipher(PROV_GCM_CTX *ctx, unsigned char *out, size_t *padlen,
      * buffer.
      */
     if (ctx->enc) {
-        if (!getivgen(ctx, out, arg))
+        if (getivgen(ctx, out, arg) == 0) {
+            ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
             goto err;
+        }
     } else {
-        if (!setivinv(ctx, out, arg))
+        if (setivinv(ctx, out, arg) == 0) {
+            ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
             goto err;
+        }
     }
 
     /* Fix buffer and length to point to payload */
@@ -603,6 +683,7 @@ static int gcm_tls_cipher(PROV_GCM_CTX *ctx, unsigned char *out, size_t *padlen,
             EVP_GCM_TLS_TAG_LEN)) {
         if (!ctx->enc)
             OPENSSL_cleanse(out, len);
+        ERR_raise(ERR_LIB_PROV, PROV_R_CIPHER_OPERATION_FAILED);
         goto err;
     }
     if (ctx->enc)

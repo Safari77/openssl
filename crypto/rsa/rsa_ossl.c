@@ -767,7 +767,8 @@ static int rsa_ossl_public_decrypt(int flen, const unsigned char *from,
         goto err;
 
     /* For X9.31: Assuming e is odd it does a 12 mod 16 test */
-    if ((padding == RSA_X931_PADDING) && ((bn_get_words(ret)[0] & 0xf) != 12))
+    if (padding == RSA_X931_PADDING
+        && (BN_is_zero(ret) || (bn_get_words(ret)[0] & 0xf) != 12))
         if (!BN_sub(ret, rsa->n, ret))
             goto err;
 
@@ -1201,7 +1202,7 @@ static int rsa_ossl_s390x_mod_exp(BIGNUM *r0, const BIGNUM *i, RSA *rsa,
     int rc;
 
     if (rsa->version != RSA_ASN1_VERSION_MULTI) {
-        rc = s390x_crt(r0, i, rsa->p, rsa->q, rsa->dmp1, rsa->dmq1, rsa->iqmp);
+        rc = s390x_crt(r0, i, rsa->p, rsa->q, rsa->dmp1, rsa->dmq1, rsa->iqmp, rsa->n);
         if (rc >= 0)
             return rc;
     }

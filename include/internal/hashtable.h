@@ -1,5 +1,5 @@
 /*
- * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
@@ -7,490 +7,499 @@
  * https://www.openssl.org/source/license.html
  */
 
-#ifndef OPENSSL_HASHTABLE_H
-#define OPENSSL_HASHTABLE_H
+#ifndef OSSL_INTERNAL_HASHTABLE_H
+#define OSSL_INTERNAL_HASHTABLE_H
 #pragma once
 
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include <openssl/e_os2.h>
-#include <internal/rcu.h>
-#include "crypto/context.h"
-
-typedef struct ht_internal_st HT;
-
-/*
- * Represents a key to a hashtable
- */
-typedef struct ht_key_header_st {
-    uint64_t cached_hash;
-    size_t keysize;
-    size_t bufsize;
-    uint8_t *keybuf;
-} HT_KEY;
+#include <openssl/crypto.h>
+#include "internal/nelem.h"
+#include "internal/hashfunc.h"
+#include "internal/queue.h"
 
 /*
- * Represents a value in the hash table
- */
-typedef struct ht_value_st {
-    void *value;
-    uintptr_t *type_id;
-    HT_KEY key;
-} HT_VALUE;
-
-/*
- * Represents a list of values filtered from a hash table
- */
-typedef struct ht_value_list_st {
-    size_t list_len;
-    HT_VALUE **list;
-} HT_VALUE_LIST;
-
-/*
- * Hashtable configuration
- */
-typedef struct ht_config_st {
-    OSSL_LIB_CTX *ctx;
-    void (*ht_free_fn)(HT_VALUE *obj);
-    uint64_t (*ht_hash_fn)(HT_KEY *key);
-    size_t init_neighborhoods;
-    uint32_t collision_check;
-    uint32_t lockless_reads;
-    uint32_t no_rcu;
-} HT_CONFIG;
-
-/*
- * Hashtable key rules
- * Any struct can be used to formulate a hash table key, as long as the
- * following rules
- * 1) The first element of the struct defining the key must be an HT_KEY
- * 2) All struct elements must have a compile time defined length
- * 3) Pointers can be used, but the value of the pointer, rather than
- *    the contents of the address it points to will be used to compute
- *    the hash
- * The key definition macros will assist with enforcing these rules
+ * Intrusive hash tables: an array of OSSL_QUEUE buckets plus an entry gauge.
+ * The caller passes the (already computed) hash to every operation. The API,
+ * the rules for cleanup and examples are in doc/internal/man7/ossl_htable.pod.
  */
 
-/*
- * Starts the definition of a hash table key
- */
-#define HT_START_KEY_DEFN(keyname) \
-    typedef struct keyname##_st {  \
-        HT_KEY key_header;         \
-        struct {
+/* The table type defined by DEFINE_HTABLE_OF(name, ...). */
+#define OSSL_HTABLE(name) OSSL_HTABLE_##name
+
+/* Sanity bound on |bits|: a table never has more than 1 << 30 buckets. */
+#define OSSL_HTABLE_MAX_BITS 30
+
+/* Static initialiser: every bucket empty and the gauge zero. */
+#define OSSL_HTABLE_INIT { { OSSL_QUEUE_INIT }, 0 }
+
+/* The entry gauge, for a pointer to a table of any kind. */
+#define ossl_htable_num(t) ((t)->num)
+#define ossl_htable_is_empty(t) ((t)->num == 0)
 
 /*
- * Ends a hash table key definitions
+ * The buckets of a static table (DEFINE_HTABLE_OF, DEFINE_HTABLE_KEYED_OF),
+ * whose count and mask are compile-time constants of the table's type. A
+ * growable table keeps them at run time and has no |buckets| member, so
+ * these three do not compile for one. ossl_htable_<name>_num_buckets() and
+ * ossl_htable_<name>_bucket() are defined for every kind of table.
  */
-#define HT_END_KEY_DEFN(keyname) \
-    }                            \
-    keyfields;                   \
-    }                            \
-    keyname;
+#define ossl_htable_num_buckets(t) OSSL_NELEM((t)->buckets)
+#define ossl_htable_mask(t) ((uint64_t)ossl_htable_num_buckets(t) - 1)
+#define ossl_htable_bucket(t, h) (&(t)->buckets[(h) & ossl_htable_mask(t)])
 
 /*
- * Defines a field in a hash table key
+ * Define OSSL_HTABLE(name), the table of 1 << |bits| buckets of |type|
+ * elements linked through OSSL_QUEUE_MEMBER(name), and its operations. The
+ * matching DEFINE_QUEUE_OF(name, type) must come first.
  */
-#define HT_DEF_KEY_FIELD(name, type) type name;
+#define DEFINE_HTABLE_OF(name, type, bits)                                \
+    OSSL_HTABLE_BITS_CHECK_(name, bits);                                  \
+    typedef struct ossl_htable_##name##_st {                              \
+        OSSL_QUEUE buckets[(size_t)1 << (bits)];                          \
+        size_t num; /* elements currently in the table */                 \
+    } OSSL_HTABLE(name);                                                  \
+    static ossl_unused ossl_inline void                                   \
+    ossl_htable_##name##_init(OSSL_HTABLE(name) *t)                       \
+    {                                                                     \
+        ossl_htable_init_buckets(t->buckets, ossl_htable_num_buckets(t)); \
+        t->num = 0;                                                       \
+    }                                                                     \
+    OSSL_HTABLE_DEFINE_STATIC_ACCESS_(name, type)                         \
+    OSSL_HTABLE_DEFINE_OPS_(name, type)                                   \
+    struct ossl_htable_dummy_st_##name
 
-/*
- * convenience macro to define a static char
- * array field in a hash table key
+/**
+ * @def OSSL_HTABLE_KEY_SIZE
+ * @brief The size in bytes of the key of a keyed table: the 128 bits that
+ * SipHash-2-4 takes.
  */
-#define HT_DEF_KEY_FIELD_CHAR_ARRAY(name, size) \
-    HT_DEF_KEY_FIELD(name[size], char)
+#define OSSL_HTABLE_KEY_SIZE OSSL_SIPHASH24_KEY_SIZE
 
-/*
- * Defines a uint8_t (blob) field in a hash table key
- */
-#define HT_DEF_KEY_FIELD_UINT8T_ARRAY(name, size) \
-    HT_DEF_KEY_FIELD(name[size], uint8_t)
-
-/*
- * Initializes a key
- */
-#define HT_INIT_KEY(key)                                                                           \
-    do {                                                                                           \
-        memset((key), 0, sizeof(*(key)));                                                          \
-        (key)->key_header.keysize = (key)->key_header.bufsize = (sizeof(*(key)) - sizeof(HT_KEY)); \
-        (key)->key_header.keybuf = (((uint8_t *)key) + sizeof(HT_KEY));                            \
-    } while (0)
-
-/*
- * Initializes a key as a raw buffer
- * This operates identically to HT_INIT_KEY
- * but it treats the provided key as a raw buffer
- * and iteratively accounts the running amount of
- * data copied into the key from the caller.
+/**
+ * @typedef OSSL_HTABLE_KEY
+ * @brief The key of a keyed table: OSSL_HTABLE_KEY_SIZE bytes.
  *
- * This MUST be used with the RAW macros below:
- * HT_COPY_RAW_KEY
- * HT_COPY_RAW_KEY_CASE
+ * It is what ossl_htable_<name>_init() of DEFINE_HTABLE_KEYED_OF and of
+ * DEFINE_HTABLE_DYN_KEYED_OF takes, and copies into the table.
  */
-#define HT_INIT_RAW_KEY(key)           \
-    do {                               \
-        HT_INIT_KEY((key));            \
-        (key)->key_header.keysize = 0; \
-    } while (0)
+typedef unsigned char OSSL_HTABLE_KEY[OSSL_HTABLE_KEY_SIZE];
 
-/*
- * Helper function to copy raw data into a key
- * This should not be called independently
- * use the HT_COPY_RAW_KEY macro instead
+/**
+ * @def DEFINE_HTABLE_KEYED_OF(name, type, bits)
+ * @brief Define the keyed table, for elements whose keys the peer chooses:
+ * the table of DEFINE_HTABLE_OF with a key of its own to hash under.
+ *
+ * The table has the operations of DEFINE_HTABLE_OF, except that
+ * ossl_htable_<name>_init(t, key) takes a key and copies it into the table.
+ * It has ossl_htable_<name>_key(), _hash() and _hash_u64() as well, which
+ * OSSL_HTABLE_DEFINE_KEYED_HASH_ describes: the hashes are SipHash-2-4
+ * under that key. OSSL_HTABLE_INIT does not set a key, so the table is
+ * always set up with _init().
+ *
+ * @param name the name that DEFINE_QUEUE_OF was given
+ * @param type the type of the elements, which embeds
+ *        OSSL_QUEUE_MEMBER(name)
+ * @param bits the table has 1 << |bits| buckets
  */
-static ossl_inline ossl_unused int ossl_key_raw_copy(HT_KEY *key, const uint8_t *buf, size_t len)
-{
-    if (key->keysize + len > key->bufsize)
-        return 0;
-    memcpy(&key->keybuf[key->keysize], buf, len);
-    key->keysize += len;
-    return 1;
-}
-
-/*
- * Copy data directly into a key
- * When initialized with HT_INIT_RAW_KEY, this macro
- * can be used to copy packed data into a key for hashtable usage
- * It is advantageous as it limits the amount of data that needs to
- * be hashed when doing inserts/lookups/deletes, as it tracks how much
- * key data is actually valid
- */
-#define HT_COPY_RAW_KEY(key, buf, len) ossl_key_raw_copy(key, buf, len)
-
-/*
- * Similar to HT_COPY_RAW_KEY but accepts a character buffer, and copies
- * data while converting case for case insensitive matches
- */
-#define HT_COPY_RAW_KEY_CASE(key, buf, len)                                            \
-    do {                                                                               \
-        size_t tmplen = (size_t)(len);                                                 \
-        if (tmplen > (key)->bufsize - (key)->keysize)                                  \
-            tmplen = (key)->bufsize - (key)->keysize;                                  \
-        ossl_ht_strcase((key), (char *)&((key)->keybuf[(key)->keysize]), buf, tmplen); \
-        (key)->keysize += tmplen;                                                      \
-    } while (0)
-
-#define HT_INIT_KEY_CACHED(key, hash)         \
-    do {                                      \
-        HT_INIT_KEY((key));                   \
-        (key)->key_header.cached_hash = hash; \
-    } while (0)
-
-#define HT_INIT_KEY_EXTERNAL(key, buf, len) \
-    do {                                    \
-        HT_INIT_KEY((key));                 \
-        (key)->key_header.keybuf = (buf);   \
-        (key)->key_header.keysize = (len);  \
-    } while (0)
-
-#define HT_KEY_GET_HASH(key) (key)->key_header.cached_hash
-
-/*
- * Resets a hash table key to a known state
- */
-#define HT_KEY_RESET(key)                                               \
-    do {                                                                \
-        memset((key)->key_header.keybuf, 0, (key)->key_header.keysize); \
-        (key)->key_header.cached_hash = 0;                              \
-    } while (0)
-
-/*
- * Sets a scalar field in a hash table key
- */
-#define HT_SET_KEY_FIELD(key, member, value) (key)->keyfields.member = value;
-
-/*
- * Sets a string field in a hash table key, preserving
- * null terminator
- */
-#define HT_SET_KEY_STRING(key, member, value)                                             \
-    do {                                                                                  \
-        if ((value) != NULL)                                                              \
-            strncpy((key)->keyfields.member, value, sizeof((key)->keyfields.member) - 1); \
-    } while (0)
-
-/*
- * This is the same as HT_SET_KEY_STRING, except that it uses
- * ossl_ht_strcase to make the value being passed case insensitive
- * This is useful for instances in which we want upper and lower case
- * key value to hash to the same entry
- */
-#define HT_SET_KEY_STRING_CASE(key, member, value)                                                  \
-    do {                                                                                            \
-        ossl_ht_strcase(NULL, (key)->keyfields.member, value, sizeof((key)->keyfields.member) - 1); \
-    } while (0)
-
-/*
- * Same as HT_SET_KEY_STRING but also takes length of the string.
- */
-#define HT_SET_KEY_STRING_N(key, member, value, len)                                          \
-    do {                                                                                      \
-        if ((value) != NULL) {                                                                \
-            if (len < sizeof((key)->keyfields.member))                                        \
-                strncpy((key)->keyfields.member, value, len);                                 \
-            else                                                                              \
-                strncpy((key)->keyfields.member, value, sizeof((key)->keyfields.member) - 1); \
-        }                                                                                     \
-    } while (0)
-
-/* Same as HT_SET_KEY_STRING_CASE but also takes length of the string. */
-#define HT_SET_KEY_STRING_CASE_N(key, member, value, len)                                               \
-    do {                                                                                                \
-        if ((size_t)len < sizeof((key)->keyfields.member))                                              \
-            ossl_ht_strcase(NULL, (key)->keyfields.member, value, len);                                 \
-        else                                                                                            \
-            ossl_ht_strcase(NULL, (key)->keyfields.member, value, sizeof((key)->keyfields.member) - 1); \
-    } while (0)
-
-/*
- * Sets a uint8_t (blob) field in a hash table key
- */
-#define HT_SET_KEY_BLOB(key, member, value, len)         \
-    do {                                                 \
-        if (value != NULL)                               \
-            memcpy((key)->keyfields.member, value, len); \
-    } while (0)
-
-/*
- * Converts a defined key type to an HT_KEY
- */
-#define TO_HT_KEY(key) &(key)->key_header
-
-/*
- * Converts an HT_KEY back to its defined
- * type
- */
-#define FROM_HT_KEY(key, type) (type)(key)
-
-/*
- * Implements the following type safe operations for a hash table
- * ossl_ht_NAME_TYPE_insert - insert a value to a hash table of type TYPE
- * ossl_ht_NAME_TYPE_get - gets a value of a specific type from the hash table
- * ossl_ht_NAME_TYPE_from_value - converts an HT_VALUE to its type
- * ossl_ht_NAME_TYPE_to_value - converts a TYPE to an HT_VALUE
- * ossl_ht_NAME_TYPE_type - boolean to detect if a value is of TYPE
- */
-#define IMPLEMENT_HT_VALUE_TYPE_FNS(vtype, name, pfx)                          \
-    static uintptr_t name##_##vtype##_id = 0;                                  \
-    pfx ossl_unused int ossl_ht_##name##_##vtype##_insert(HT *h, HT_KEY *key,  \
-        vtype *data,                                                           \
-        vtype **olddata)                                                       \
+#define DEFINE_HTABLE_KEYED_OF(name, type, bits)                               \
+    OSSL_HTABLE_BITS_CHECK_(name, bits);                                       \
+    typedef struct ossl_htable_##name##_st {                                   \
+        OSSL_QUEUE buckets[(size_t)1 << (bits)];                               \
+        size_t num; /* elements currently in the table */                      \
+        OSSL_HTABLE_KEY key; /* set by _init() */                              \
+    } OSSL_HTABLE(name);                                                       \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_init(OSSL_HTABLE(name) *t, const OSSL_HTABLE_KEY key) \
     {                                                                          \
-        HT_VALUE inval;                                                        \
-        HT_VALUE *oval = NULL;                                                 \
-        int rc;                                                                \
-                                                                               \
-        inval.value = data;                                                    \
-        inval.type_id = &name##_##vtype##_id;                                  \
-        rc = ossl_ht_insert(h, key, &inval, olddata == NULL ? NULL : &oval);   \
-        if (oval != NULL)                                                      \
-            *olddata = (vtype *)ossl_ht_inner_value(h, oval);                  \
-        return rc;                                                             \
+        ossl_htable_init_buckets(t->buckets, ossl_htable_num_buckets(t));      \
+        t->num = 0;                                                            \
+        memcpy(t->key, key, sizeof(t->key));                                   \
     }                                                                          \
-                                                                               \
-    pfx ossl_unused vtype *ossl_ht_##name##_##vtype##_from_value(HT_VALUE *v)  \
+    OSSL_HTABLE_DEFINE_KEYED_HASH_(name)                                       \
+    OSSL_HTABLE_DEFINE_STATIC_ACCESS_(name, type)                              \
+    OSSL_HTABLE_DEFINE_OPS_(name, type)                                        \
+    struct ossl_htable_dummy_st_##name
+
+/**
+ * @def OSSL_HTABLE_MEMBER(name)
+ * @brief Define the fields that embed an element in the growable table
+ * |name|: the link, and the hash the element was added under.
+ *
+ * It takes the place of OSSL_QUEUE_MEMBER(name) in the element of a table
+ * of DEFINE_HTABLE_DYN_OF or DEFINE_HTABLE_DYN_KEYED_OF. The link has the
+ * name that OSSL_QUEUE_MEMBER(name) gives it, which is what
+ * DEFINE_QUEUE_OF(name, type) goes by.
+ *
+ * @param name the name of the table
+ */
+#define OSSL_HTABLE_MEMBER(name)  \
+    OSSL_QNODE ossl_queue_##name; \
+    uint64_t ossl_htable_hash_##name
+
+/**
+ * @def DEFINE_HTABLE_DYN_OF(name, type, min_bits, max_bits)
+ * @brief Define OSSL_HTABLE(name), the growable table of |type| elements,
+ * and its operations.
+ *
+ * The table starts with 1 << |min_bits| buckets held in the table itself
+ * and doubles them, up to 1 << |max_bits|, when it holds more elements than
+ * buckets. ossl_htable_<name>_cleanup() frees the buckets it has grown. The
+ * matching DEFINE_QUEUE_OF(name, type) must come first.
+ *
+ * The current buckets are |dyn_buckets|, not |buckets|, to keep the static
+ * tables' accessors, which take OSSL_NELEM() of |buckets|, from compiling.
+ *
+ * @param name the name that DEFINE_QUEUE_OF was given
+ * @param type the type of the elements, which embeds
+ *        OSSL_HTABLE_MEMBER(name)
+ * @param min_bits the bits of the buckets held in the table itself
+ * @param max_bits the bits of the largest bucket array
+ */
+#define DEFINE_HTABLE_DYN_OF(name, type, min_bits, max_bits) \
+    OSSL_HTABLE_DYN_BITS_CHECK_(name, min_bits, max_bits);   \
+    typedef struct ossl_htable_##name##_st {                 \
+        OSSL_HTABLE_DYN_FIELDS_(min_bits)                    \
+    } OSSL_HTABLE(name);                                     \
+    OSSL_HTABLE_DEFINE_DYN_OPS_(name, type, max_bits)        \
+    static ossl_unused ossl_inline void                      \
+    ossl_htable_##name##_init(OSSL_HTABLE(name) *t)          \
+    {                                                        \
+        ossl_htable_##name##_reset_(t);                      \
+    }                                                        \
+    struct ossl_htable_dummy_st_##name
+
+/**
+ * @def DEFINE_HTABLE_DYN_KEYED_OF(name, type, min_bits, max_bits)
+ * @brief Define the growable table, keyed as DEFINE_HTABLE_KEYED_OF is.
+ *
+ * The table grows as that of DEFINE_HTABLE_DYN_OF does and has the same
+ * operations, except that ossl_htable_<name>_init(t, key) takes a key and
+ * copies it into the table. It has ossl_htable_<name>_key(), _hash() and
+ * _hash_u64() as well, which a table of DEFINE_HTABLE_KEYED_OF has.
+ *
+ * @param name the name of the table
+ * @param type the type of the elements, which embeds
+ *        OSSL_HTABLE_MEMBER(name)
+ * @param min_bits the bits of the buckets held in the table itself
+ * @param max_bits the bits of the largest bucket array
+ */
+#define DEFINE_HTABLE_DYN_KEYED_OF(name, type, min_bits, max_bits)             \
+    OSSL_HTABLE_DYN_BITS_CHECK_(name, min_bits, max_bits);                     \
+    typedef struct ossl_htable_##name##_st {                                   \
+        OSSL_HTABLE_DYN_FIELDS_(min_bits)                                      \
+        OSSL_HTABLE_KEY key; /* set by _init() */                              \
+    } OSSL_HTABLE(name);                                                       \
+    OSSL_HTABLE_DEFINE_DYN_OPS_(name, type, max_bits)                          \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_init(OSSL_HTABLE(name) *t, const OSSL_HTABLE_KEY key) \
     {                                                                          \
-        uintptr_t *expect_type = &name##_##vtype##_id;                         \
-        if (v == NULL)                                                         \
-            return NULL;                                                       \
-        if (v->type_id != expect_type)                                         \
-            return NULL;                                                       \
-        return (vtype *)v->value;                                              \
+        ossl_htable_##name##_reset_(t);                                        \
+        memcpy(t->key, key, sizeof(t->key));                                   \
     }                                                                          \
-                                                                               \
-    pfx ossl_unused vtype *ossl_unused ossl_ht_##name##_##vtype##_get(HT *h,   \
-        HT_KEY *key,                                                           \
-        HT_VALUE **v)                                                          \
+    OSSL_HTABLE_DEFINE_KEYED_HASH_(name)                                       \
+    struct ossl_htable_dummy_st_##name
+
+/* Implementation details shared by the table definitions. */
+
+#define OSSL_HTABLE_BITS_CHECK_(name, bits)      \
+    typedef char ossl_htable_##name##_bits_check \
+        [(unsigned)(bits) <= OSSL_HTABLE_MAX_BITS ? 1 : -1]
+
+/**
+ * @def OSSL_HTABLE_DYN_BITS_CHECK_(name, min_bits, max_bits)
+ * @brief Fail to compile unless |min_bits| <= |max_bits| <=
+ * OSSL_HTABLE_MAX_BITS, for both kinds of growable table.
+ * @param name the name of the table
+ * @param min_bits the bits of the buckets held in the table itself
+ * @param max_bits the bits of the largest bucket array
+ */
+#define OSSL_HTABLE_DYN_BITS_CHECK_(name, min_bits, max_bits) \
+    OSSL_HTABLE_BITS_CHECK_(name, max_bits);                  \
+    typedef char ossl_htable_##name##_min_bits_check          \
+        [(unsigned)(min_bits) <= (unsigned)(max_bits) ? 1 : -1]
+
+/**
+ * @def OSSL_HTABLE_DYN_FIELDS_(min_bits)
+ * @brief The fields that both kinds of growable table have.
+ * @param min_bits the bits of the buckets held in the table itself
+ */
+#define OSSL_HTABLE_DYN_FIELDS_(min_bits)                                \
+    OSSL_QUEUE *dyn_buckets; /* inline_buckets, or a grown heap array */ \
+    size_t mask; /* number of buckets - 1 */                             \
+    size_t num; /* elements currently in the table */                    \
+    OSSL_QUEUE inline_buckets[(size_t)1 << (min_bits)];
+
+/**
+ * @def OSSL_HTABLE_DEFINE_DYN_OPS_(name, type, max_bits)
+ * @brief Define the operations of both kinds of growable table, except
+ * ossl_htable_<name>_init().
+ *
+ * One of them is ossl_htable_<name>_reset_(t), which the _init() of either
+ * kind and _cleanup() call: it leaves the table empty, on the buckets held
+ * in the table itself, and does not touch a key.
+ *
+ * @param name the name of the table
+ * @param type the type of the elements
+ * @param max_bits the bits of the largest bucket array
+ */
+#define OSSL_HTABLE_DEFINE_DYN_OPS_(name, type, max_bits)                      \
+    /* The buckets inline and empty: all of _init() but the key */             \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_reset_(OSSL_HTABLE(name) *t)                          \
     {                                                                          \
-        HT_VALUE *vv;                                                          \
-        vv = ossl_ht_get(h, key);                                              \
-        if (vv == NULL)                                                        \
-            return NULL;                                                       \
-        *v = ossl_ht_deref_value(h, &vv);                                      \
-        return ossl_ht_##name##_##vtype##_from_value(*v);                      \
+        t->dyn_buckets = t->inline_buckets;                                    \
+        t->mask = OSSL_NELEM(t->inline_buckets) - 1;                           \
+        t->num = 0;                                                            \
+        ossl_htable_init_buckets(t->dyn_buckets, t->mask + 1);                 \
     }                                                                          \
-                                                                               \
-    pfx ossl_unused HT_VALUE *ossl_ht_##name##_##vtype##_to_value(vtype *data, \
-        HT_VALUE *v)                                                           \
+    /*                                                                         \
+     * Free the grown buckets. The elements are neither visited nor unlinked.  \
+     * The buckets are left as _init() leaves them, and the key of a keyed     \
+     * table as it was, so that a second cleanup is harmless.                  \
+     */                                                                        \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_cleanup(OSSL_HTABLE(name) *t)                         \
     {                                                                          \
-        v->type_id = &name##_##vtype##_id;                                     \
-        v->value = data;                                                       \
-        return v;                                                              \
+        if (t->dyn_buckets != t->inline_buckets)                               \
+            OPENSSL_free(t->dyn_buckets);                                      \
+        ossl_htable_##name##_reset_(t);                                        \
     }                                                                          \
-                                                                               \
-    pfx ossl_unused int ossl_ht_##name##_##vtype##_type(HT_VALUE *h)           \
+    static ossl_unused ossl_inline size_t                                      \
+    ossl_htable_##name##_num_buckets(const OSSL_HTABLE(name) *t)               \
     {                                                                          \
-        return h->type_id == &name##_##vtype##_id;                             \
+        return t->mask + 1;                                                    \
+    }                                                                          \
+    static ossl_unused ossl_inline OSSL_QUEUE *                                \
+    ossl_htable_##name##_bucket(const OSSL_HTABLE(name) *t, uint64_t hash)     \
+    {                                                                          \
+        return &t->dyn_buckets[(size_t)hash & t->mask];                        \
+    }                                                                          \
+    static ossl_unused ossl_inline uint64_t                                    \
+    ossl_htable_##name##_hash_of(const type *el)                               \
+    {                                                                          \
+        return el->ossl_htable_hash_##name;                                    \
+    }                                                                          \
+    static ossl_unused ossl_inline int                                         \
+    ossl_htable_##name##_hash_eq(const type *el, uint64_t hash)                \
+    {                                                                          \
+        return el->ossl_htable_hash_##name == hash;                            \
+    }                                                                          \
+    /* Re-link every element into |n| buckets by its stored hash. */           \
+    static ossl_unused int                                                     \
+    ossl_htable_##name##_resize_(OSSL_HTABLE(name) *t, size_t n)               \
+    {                                                                          \
+        type *p, *pn;                                                          \
+                                                                               \
+        /*                                                                     \
+         * Growing is best effort, so a failure here is not an error of the    \
+         * operation that asked for it: no file and line, nothing is raised.   \
+         */                                                                    \
+        OSSL_QUEUE *nb = CRYPTO_malloc_array(n, sizeof(*nb), NULL, 0);         \
+        if (nb == NULL)                                                        \
+            return 0;                                                          \
+        ossl_htable_init_buckets(nb, n);                                       \
+        for (size_t i = 0; i <= t->mask; i++)                                  \
+            OSSL_QUEUE_FOREACH_DELSAFE (p, pn, name, &t->dyn_buckets[i]) {     \
+                /* The old buckets are discarded whole: no unlinking needed */ \
+                ossl_queue_##name##_init_elem(p);                              \
+                ossl_queue_##name##_add(                                       \
+                    &nb[(size_t)p->ossl_htable_hash_##name & (n - 1)], p);     \
+            }                                                                  \
+        if (t->dyn_buckets != t->inline_buckets)                               \
+            OPENSSL_free(t->dyn_buckets);                                      \
+        t->dyn_buckets = nb;                                                   \
+        t->mask = n - 1;                                                       \
+        return 1;                                                              \
+    }                                                                          \
+    /*                                                                         \
+     * Grow the buckets for |n| elements at one per bucket, within max_bits.   \
+     * Returns 0 if the allocation failed, the table being unchanged.          \
+     */                                                                        \
+    static ossl_unused ossl_inline int                                         \
+    ossl_htable_##name##_reserve(OSSL_HTABLE(name) *t, size_t n)               \
+    {                                                                          \
+        size_t nb = t->mask + 1;                                               \
+                                                                               \
+        while (nb < n && nb < ((size_t)1 << (max_bits)))                       \
+            nb <<= 1;                                                          \
+        return nb == t->mask + 1 || ossl_htable_##name##_resize_(t, nb);       \
+    }                                                                          \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_add(OSSL_HTABLE(name) *t, type *el, uint64_t hash)    \
+    {                                                                          \
+        el->ossl_htable_hash_##name = hash;                                    \
+        ossl_queue_##name##_add(ossl_htable_##name##_bucket(t, hash), el);     \
+        if (++t->num > t->mask + 1 && t->mask < ((size_t)1 << (max_bits)) - 1) \
+            (void)ossl_htable_##name##_resize_(t, (t->mask + 1) * 2);          \
+    }                                                                          \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_del(OSSL_HTABLE(name) *t, type *el)                   \
+    {                                                                          \
+        ossl_queue_##name##_del(el);                                           \
+        t->num--;                                                              \
+    }                                                                          \
+    /* As for a static table; |hash| becomes the element's stored hash. */     \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_ruc(OSSL_HTABLE(name) *t, type *el, uint64_t hash)    \
+    {                                                                          \
+        ossl_queue_##name##_del(el);                                           \
+        el->ossl_htable_hash_##name = hash;                                    \
+        ossl_queue_##name##_add(ossl_htable_##name##_bucket(t, hash), el);     \
+    }                                                                          \
+    OSSL_HTABLE_DEFINE_COMMON_OPS_(name, type)
+
+/**
+ * @def OSSL_HTABLE_DEFINE_KEYED_HASH_(name)
+ * @brief Define the hash functions of both kinds of keyed table, and
+ * ossl_htable_<name>_key().
+ *
+ *     const unsigned char *ossl_htable_<name>_key(const table *t);
+ *     uint64_t ossl_htable_<name>_hash(const table *t, const void *data,
+ *                                      size_t len);
+ *     uint64_t ossl_htable_<name>_hash_u64(const table *t, uint64_t x);
+ *
+ * _key() returns the key that _init() was given: OSSL_HTABLE_KEY_SIZE bytes
+ * that belong to the table. _hash() and _hash_u64() return SipHash-2-4
+ * under that key, of the |len| bytes at |data| and of the eight bytes of
+ * |x|, least significant first.
+ *
+ * @param name the name of the table
+ */
+#define OSSL_HTABLE_DEFINE_KEYED_HASH_(name)                                \
+    static ossl_unused ossl_inline const unsigned char *                    \
+    ossl_htable_##name##_key(const OSSL_HTABLE(name) *t)                    \
+    {                                                                       \
+        return t->key;                                                      \
+    }                                                                       \
+    static ossl_unused ossl_inline uint64_t                                 \
+    ossl_htable_##name##_hash(const OSSL_HTABLE(name) *t, const void *data, \
+        size_t len)                                                         \
+    {                                                                       \
+        return ossl_siphash24_u64(t->key, data, len);                       \
+    }                                                                       \
+    static ossl_unused ossl_inline uint64_t                                 \
+    ossl_htable_##name##_hash_u64(const OSSL_HTABLE(name) *t, uint64_t x)   \
+    {                                                                       \
+        unsigned char b[8];                                                 \
+                                                                            \
+        for (size_t i = 0; i < sizeof(b); i++)                              \
+            b[i] = (unsigned char)(x >> (8 * i));                           \
+        return ossl_siphash24_u64(t->key, b, sizeof(b));                    \
     }
 
-#define DECLARE_HT_VALUE_TYPE_FNS(vtype, name)                               \
-    int ossl_ht_##name##_##vtype##_insert(HT *h, HT_KEY *key, vtype *data,   \
-        vtype **olddata);                                                    \
-    vtype *ossl_ht_##name##_##vtype##_from_value(HT_VALUE *v);               \
-    vtype *ossl_unused ossl_ht_##name##_##vtype##_get(HT *h,                 \
-        HT_KEY *key,                                                         \
-        HT_VALUE **v);                                                       \
-    HT_VALUE *ossl_ht_##name##_##vtype##_to_value(vtype *data, HT_VALUE *v); \
-    int ossl_ht_##name##_##vtype##_type(HT_VALUE *h);
-
 /*
- * Helper function to construct case insensitive keys
+ * The per-name accessors of a static table, which the macros below use so
+ * that they work on either kind. A static table stores no hashes, so
+ * _hash_eq() lets every element through to the caller's comparison.
  */
-static ossl_inline ossl_unused void ossl_ht_strcase(HT_KEY *key, char *tgt, const char *src, size_t len)
+#define OSSL_HTABLE_DEFINE_STATIC_ACCESS_(name, type)                      \
+    /* Marks a table that never re-links: DEFINE_HTABLE_RCU_OF */          \
+    typedef char ossl_htable_##name##_fixed_size;                          \
+    static ossl_unused ossl_inline size_t                                  \
+    ossl_htable_##name##_num_buckets(const OSSL_HTABLE(name) *t)           \
+    {                                                                      \
+        return ossl_htable_num_buckets(t);                                 \
+    }                                                                      \
+    static ossl_unused ossl_inline OSSL_QUEUE *                            \
+    ossl_htable_##name##_bucket(const OSSL_HTABLE(name) *t, uint64_t hash) \
+    {                                                                      \
+        return (OSSL_QUEUE *)ossl_htable_bucket(t, hash);                  \
+    }                                                                      \
+    static ossl_unused ossl_inline int                                     \
+    ossl_htable_##name##_hash_eq(const type *el, uint64_t hash)            \
+    {                                                                      \
+        (void)el;                                                          \
+        (void)hash;                                                        \
+        return 1;                                                          \
+    }                                                                      \
+    /* Nothing to free. Same contract as for a growable table. */          \
+    static ossl_unused ossl_inline void                                    \
+    ossl_htable_##name##_cleanup(OSSL_HTABLE(name) *t)                     \
+    {                                                                      \
+        (void)t;                                                           \
+    }
+
+static ossl_unused ossl_inline void
+ossl_htable_init_buckets(OSSL_QUEUE *buckets, size_t n)
 {
-    size_t i;
-#if defined(CHARSET_EBCDIC) && !defined(CHARSET_EBCDIC_TEST)
-    const long int case_adjust = ~0x40;
-#else
-    const long int case_adjust = ~0x20;
-#endif
-
-    if (src == NULL)
-        return;
-
-    /*
-     * If we're passed a key, we're doing raw key copies
-     * so check that we don't overflow here, and truncate if
-     * we copy more space than we have available
-     */
-    if (key != NULL && key->keysize + len > key->bufsize)
-        len = (size_t)(key->bufsize - key->keysize);
-
-    for (i = 0; i < len && src[i] != '\0'; i++)
-        tgt[i] = case_adjust & src[i];
+    for (size_t i = 0; i < n; i++)
+        ossl_queue_init(&buckets[i]);
 }
 
-/*
- * Create a new hashtable
- */
-HT *ossl_ht_new(const HT_CONFIG *conf);
+#define OSSL_HTABLE_DEFINE_OPS_(name, type)                                 \
+    static ossl_unused ossl_inline void                                     \
+    ossl_htable_##name##_add(OSSL_HTABLE(name) *t, type *el, uint64_t hash) \
+    {                                                                       \
+        ossl_queue_##name##_add(ossl_htable_bucket(t, hash), el);           \
+        t->num++;                                                           \
+    }                                                                       \
+    static ossl_unused ossl_inline void                                     \
+    ossl_htable_##name##_del(OSSL_HTABLE(name) *t, type *el)                \
+    {                                                                       \
+        ossl_queue_##name##_del(el);                                        \
+        t->num--;                                                           \
+    }                                                                       \
+    /*                                                                      \
+     * Recently-used-cache promotion: move |el| to the head of the bucket   \
+     * for |hash| (which may differ from its current bucket if the key      \
+     * changed). The entry count is unchanged.                              \
+     */                                                                     \
+    static ossl_unused ossl_inline void                                     \
+    ossl_htable_##name##_ruc(OSSL_HTABLE(name) *t, type *el, uint64_t hash) \
+    {                                                                       \
+        ossl_queue_##name##_del(el);                                        \
+        ossl_queue_##name##_add(ossl_htable_bucket(t, hash), el);           \
+    }                                                                       \
+    OSSL_HTABLE_DEFINE_COMMON_OPS_(name, type)
+
+/* The operations that are the same for static and growable tables. */
+#define OSSL_HTABLE_DEFINE_COMMON_OPS_(name, type)                             \
+    static ossl_unused ossl_inline type *                                      \
+    ossl_htable_##name##_head(const OSSL_HTABLE(name) *t, uint64_t hash)       \
+    {                                                                          \
+        return ossl_queue_##name##_head(ossl_htable_##name##_bucket(t, hash)); \
+    }                                                                          \
+    /*                                                                         \
+     * Visit every element. |fn| may remove the element it is handed but no    \
+     * other one, and may not add elements.                                    \
+     */                                                                        \
+    static ossl_unused ossl_inline void                                        \
+    ossl_htable_##name##_doall_arg(OSSL_HTABLE(name) *t,                       \
+        void (*fn)(type * el, void *arg), void *arg)                           \
+    {                                                                          \
+        type *p, *pn;                                                          \
+        size_t i, n = ossl_htable_##name##_num_buckets(t);                     \
+                                                                               \
+        for (i = 0; i < n; i++)                                                \
+            OSSL_QUEUE_FOREACH_DELSAFE (p, pn, name,                           \
+                ossl_htable_##name##_bucket(t, i))                             \
+                fn(p, arg);                                                    \
+    }
+
+#define OSSL_HTABLE_FOREACH(p, name, t, hash) \
+    OSSL_QUEUE_FOREACH (p, name, ossl_htable_##name##_bucket((t), (hash)))
+
+#define OSSL_HTABLE_FOREACH_DELSAFE(p, pn, name, t, hash) \
+    OSSL_QUEUE_FOREACH_DELSAFE (p, pn, name,              \
+        ossl_htable_##name##_bucket((t), (hash)))
 
 /*
- * Frees a hash table, potentially freeing all elements
+ * Search the bucket for |hash|, leaving in |p| the first element for which
+ * |cond| (an expression over |p|) holds, or NULL. |hash| is evaluated once.
+ * In a growable table |cond| is only evaluated for the elements stored under
+ * the same |hash|.
  */
-void ossl_ht_free(HT *htable);
+#define OSSL_HTABLE_FIND(p, name, t, hash, cond)                        \
+    do {                                                                \
+        const uint64_t ossl_htable_find_hash_ = (hash);                 \
+                                                                        \
+        OSSL_HTABLE_FOREACH (p, name, t, ossl_htable_find_hash_)        \
+            if (ossl_htable_##name##_hash_eq(p, ossl_htable_find_hash_) \
+                && (cond))                                              \
+                break;                                                  \
+    } while (0)
 
-/*
- * Lock the table for reading
- */
-int ossl_ht_read_lock(HT *htable);
-
-/*
- * Lock the table for writing
- */
-void ossl_ht_write_lock(HT *htable);
-
-/*
- * Read unlock
- */
-void ossl_ht_read_unlock(HT *htable);
-
-/*
- * Write unlock
- */
-void ossl_ht_write_unlock(HT *htable);
-
-/*
- * Empties a hash table, potentially freeing all elements
- */
-int ossl_ht_flush(HT *htable);
-
-/*
- * Inserts an element to a hash table, optionally returning
- * replaced data to caller
- * Returns 1 if the insert was successful, 0 on duplicate without
- * replacement, invalid input, or another non-allocation failure, and -1
- * on allocation failure or if the table could not be grown.
- */
-int ossl_ht_insert(HT *htable, HT_KEY *key, HT_VALUE *data,
-    HT_VALUE **olddata);
-
-/*
- * Deletes a value from a hash table, based on key
- * Returns 1 if the key was removed, 0 if they key was not found
- */
-int ossl_ht_delete(HT *htable, HT_KEY *key);
-
-/*
- * Returns number of elements in the hash table
- */
-size_t ossl_ht_count(HT *htable);
-
-/*
- * Iterates over each element in the table.
- * aborts the loop when cb returns 0
- * Contents of elements in the list may be modified during
- * this traversal, assuming proper thread safety is observed while doing
- * so (holding the table write lock is sufficient).  However, elements of the
- * table may not be inserted or removed while iterating.
- */
-void ossl_ht_foreach_until(HT *htable, int (*cb)(HT_VALUE *obj, void *arg),
-    void *arg);
-/*
- * Returns a list of elements in a hash table based on
- * filter function return value.  Returns NULL on error,
- * or an HT_VALUE_LIST object on success.  Note it is possible
- * That a list will be returned with 0 entries, if none were found.
- * The zero length list must still be freed via ossl_ht_value_list_free
- */
-HT_VALUE_LIST *ossl_ht_filter(HT *htable, size_t max_len,
-    int (*filter)(HT_VALUE *obj, void *arg),
-    void *arg);
-/*
- * Frees the list returned from ossl_ht_filter
- */
-void ossl_ht_value_list_free(HT_VALUE_LIST *list);
-
-/*
- * Fetches a value from the hash table, based
- * on key.  Returns NULL if the element was not found.
- */
-HT_VALUE *ossl_ht_get(HT *htable, HT_KEY *key);
-
-/**
- * ossl_ht_deref_value - Dereference a value stored in a hash table entry
- * @h:   The hash table handle
- * @val: Pointer to the value pointer inside the hash table
- *
- * This helper returns the actual value stored in a hash table entry,
- * with awareness of whether the table is configured for RCU (Read-Copy-Update)
- * safe lookups.
- *
- * If the hash table is configured to use RCU lookups, the function
- * calls ossl_rcu_deref() to safely read the value under RCU protection.
- * This ensures that the caller sees a consistent pointer in concurrent environments.
- *
- * If RCU is not enabled (i.e. `h->config.no_rcu` is true), the function
- * simply dereferences @val directly.
- *
- * Return:
- * A pointer to the dereferenced hash table value (`HT_VALUE *`), or NULL if
- * the underlying pointer is NULL.
- */
-HT_VALUE *ossl_ht_deref_value(HT *p, HT_VALUE **val);
-
-/**
- * ossl_ht_inner_value - Extract the user payload from a hash table value
- * @h: The hash table handle
- * @v: The hash table value wrapper (HT_VALUE)
- *
- * This helper returns the user-provided payload stored inside a
- * hash table value container. The behavior differs depending on
- * whether the hash table is configured to use RCU (Read-Copy-Update)
- * for concurrency control.
- *
- * - If RCU is enabled, the function simply returns `v->value` without
- *   modifying or freeing the container.
- *
- * - If RCU is disabled the container structure `v` is no longer needed once
- *   the inner pointer has been extracted. In this case, the function frees
- *   `v` and returns the inner `value` pointer directly.
- *
- * Return:
- * A pointer to the user payload (`void *`) contained in the hash table
- * value wrapper.
- */
-void *ossl_ht_inner_value(HT *h, HT_VALUE *v);
-
-#endif
+#endif /* OSSL_INTERNAL_HASHTABLE_H */

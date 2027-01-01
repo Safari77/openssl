@@ -216,7 +216,7 @@ static int port_init(QUIC_PORT *port)
         || !EVP_EncryptInit_ex(port->token_ctx, cipher, NULL, NULL, NULL)
         || (key_len = EVP_CIPHER_CTX_get_key_length(port->token_ctx)) <= 0
         || (token_key = OPENSSL_malloc(key_len)) == NULL
-        || !RAND_priv_bytes_ex(port->engine->libctx, token_key, key_len, 0)
+        || RAND_priv_bytes_ex(port->engine->libctx, token_key, key_len, 0) <= 0
         || !EVP_EncryptInit_ex(port->token_ctx, NULL, NULL, token_key, NULL))
         goto err;
 
@@ -477,8 +477,8 @@ int ossl_quic_port_set_net_wbio(QUIC_PORT *port, BIO *net_wbio)
     if (!port_update_poll_desc(port, net_wbio, /*for_write=*/1))
         return 0;
 
-    OSSL_LIST_FOREACH(ch, ch, &port->channel_list)
-    ossl_qtx_set_bio(ch->qtx, net_wbio);
+    OSSL_LIST_FOREACH (ch, ch, &port->channel_list)
+        ossl_qtx_set_bio(ch->qtx, net_wbio);
 
     port->net_wbio = net_wbio;
     port_update_addressing_mode(port);
@@ -586,7 +586,7 @@ err:
 }
 
 static QUIC_CHANNEL *port_make_channel(QUIC_PORT *port, SSL *tls, OSSL_QRX *qrx,
-    int is_server, int is_tserver)
+    int is_server)
 {
     QUIC_CHANNEL_ARGS args = { 0 };
     QUIC_CHANNEL *ch;
@@ -600,7 +600,6 @@ static QUIC_CHANNEL *port_make_channel(QUIC_PORT *port, SSL *tls, OSSL_QRX *qrx,
     args.lcidm = port->lcidm;
     args.srtm = port->srtm;
     args.qrx = qrx;
-    args.is_tserver_ch = is_tserver;
 
     args.max_idle_timeout = port->max_idle_timeout;
     args.max_udp_payload_size = port->max_udp_payload_size;
@@ -686,25 +685,13 @@ err:
 
 QUIC_CHANNEL *ossl_quic_port_create_outgoing(QUIC_PORT *port, SSL *tls)
 {
-    return port_make_channel(port, tls, NULL, /* is_server= */ 0,
-        /* is_tserver= */ 0);
+    return port_make_channel(port, tls, NULL, /* is_server= */ 0);
 }
 
-QUIC_CHANNEL *ossl_quic_port_create_incoming(QUIC_PORT *port, SSL *tls)
+QUIC_CHANNEL *ossl_quic_port_create_server_channel(QUIC_PORT *port,
+    OSSL_QRX *qrx)
 {
-    QUIC_CHANNEL *ch;
-
-    assert(port->tserver_ch == NULL);
-
-    /*
-     * pass -1 for qrx to indicate port will create qrx
-     * later in port_default_packet_handler() when calling port_bind_channel().
-     */
-    ch = port_make_channel(port, tls, NULL, /* is_server= */ 1,
-        /* is_tserver_ch */ 1);
-    port->tserver_ch = ch;
-    port->allow_incoming = 1;
-    return ch;
+    return port_make_channel(port, NULL, qrx, /* is_server= */ 1);
 }
 
 QUIC_CHANNEL *ossl_quic_port_pop_incoming(QUIC_PORT *port)
@@ -821,8 +808,7 @@ void ossl_quic_port_subtick(QUIC_PORT *port, QUIC_TICK_RESULT *res,
             port_rx_pre(port);
 
         /* Iterate through all channels and service them. */
-        OSSL_LIST_FOREACH(ch, ch, &port->channel_list)
-        {
+        OSSL_LIST_FOREACH (ch, ch, &port->channel_list) {
             QUIC_TICK_RESULT subr = { 0 };
 
             ossl_quic_channel_subtick(ch, &subr, flags);
@@ -882,25 +868,7 @@ static void port_bind_channel(QUIC_PORT *port, const BIO_ADDR *peer,
 {
     QUIC_CHANNEL *ch;
 
-    /*
-     * If we're running with a simulated tserver, it will already have
-     * a dummy channel created, use that instead
-     */
-    if (port->tserver_ch != NULL) {
-        ch = port->tserver_ch;
-        port->tserver_ch = NULL;
-        if (peer != NULL && BIO_ADDR_family(peer) != AF_UNSPEC)
-            ossl_quic_channel_set_peer_addr(ch, peer);
-
-        ossl_quic_channel_bind_qrx(ch, qrx);
-        ossl_qrx_set_msg_callback(ch->qrx, ch->msg_callback,
-            ch->msg_callback_ssl);
-        ossl_qrx_set_msg_callback_arg(ch->qrx, ch->msg_callback_arg);
-    } else {
-        ch = port_make_channel(port, NULL, qrx, /* is_server= */ 1,
-            /* is_tserver */ 0);
-    }
-
+    ch = ossl_quic_port_create_server_channel(port, qrx);
     if (ch == NULL)
         return;
 
@@ -942,6 +910,10 @@ static void port_bind_channel(QUIC_PORT *port, const BIO_ADDR *peer,
             return;
         }
     }
+
+    if (port->new_channel_cb != NULL && ch->tls != NULL)
+        port->new_channel_cb(SSL_CONNECTION_FROM_SSL(ch->tls)->user_ssl, ch,
+            port->new_channel_cb_arg);
 
     ossl_list_incoming_ch_insert_tail(&port->incoming_channel_list, ch);
     *new_ch = ch;
@@ -1116,7 +1088,7 @@ static int encrypt_validation_token(const QUIC_PORT *port,
     data = ciphertext + iv_len;
     tag = data + pt_len;
 
-    if (!RAND_bytes_ex(port->engine->libctx, ciphertext, iv_len, 0)
+    if (RAND_bytes_ex(port->engine->libctx, ciphertext, iv_len, 0) <= 0
         || !EVP_EncryptInit_ex(port->token_ctx, NULL, NULL, NULL, iv)
         || !EVP_EncryptUpdate(port->token_ctx, data, &len, plaintext, (int)pt_len)
         || !EVP_EncryptFinal_ex(port->token_ctx, data + pt_len, &len)
@@ -1476,6 +1448,10 @@ err:
  *              token is valid.
  * @param scid  Pointer to the connection ID structure to store the SCID if the
  *              token is valid.
+ * @param gen_new_token Set to 1 if a NEW_TOKEN frame should be sent on the
+ *              new connection.
+ * @param is_retry Set to 1 if the token decrypted and parsed as a token we
+ *              minted for a RETRY packet, even if it then failed validation.
  *
  * @return      1 if the token is valid and ODCID/SCID are successfully set.
  *              0 otherwise.
@@ -1489,7 +1465,8 @@ err:
  *   configurable in the future.
  */
 static int port_validate_token(QUIC_PKT_HDR *hdr, QUIC_PORT *port,
-    BIO_ADDR *peer, QUIC_CONN_ID *odcid, uint8_t *gen_new_token)
+    BIO_ADDR *peer, QUIC_CONN_ID *odcid, uint8_t *gen_new_token,
+    uint8_t *is_retry)
 {
     int ret = 0;
     QUIC_VALIDATION_TOKEN token = { 0 };
@@ -1499,6 +1476,7 @@ static int port_validate_token(QUIC_PKT_HDR *hdr, QUIC_PORT *port,
     OSSL_TIME now = ossl_time_now();
 
     *gen_new_token = 0;
+    *is_retry = 0;
 
     if (!decrypt_validation_token(port, hdr->token, hdr->token_len, NULL,
             &dec_token_len)
@@ -1507,6 +1485,8 @@ static int port_validate_token(QUIC_PKT_HDR *hdr, QUIC_PORT *port,
             dec_token, &dec_token_len)
         || !parse_validation_token(&token, dec_token, dec_token_len))
         goto err;
+
+    *is_retry = token.is_retry;
 
     /*
      * Validate token timestamp. Current time should not be before the token
@@ -1603,7 +1583,7 @@ static void generate_new_token(QUIC_CHANNEL *ch, BIO_ADDR *peer)
      * data, as we won't use it anyway
      */
     rscid.id_len = 8;
-    if (!RAND_bytes_ex(ch->port->engine->libctx, rscid.id, 8, 0)) {
+    if (RAND_bytes_ex(ch->port->engine->libctx, rscid.id, 8, 0) <= 0) {
         OPENSSL_free(ct_buf);
         return;
     }
@@ -1642,6 +1622,7 @@ static void port_default_packet_handler(QUIC_URXE *e, void *arg,
     QUIC_CHANNEL *ch = NULL, *new_ch = NULL;
     QUIC_CONN_ID odcid;
     uint8_t gen_new_token = 0;
+    uint8_t is_retry_token = 0;
     OSSL_QRX *qrx = NULL, *qrx_ref;
     OSSL_QRX *qrx_src = NULL;
     OSSL_QRX_ARGS qrx_args = { 0 };
@@ -1659,6 +1640,7 @@ static void port_default_packet_handler(QUIC_URXE *e, void *arg,
         && ossl_quic_lcidm_lookup(port->lcidm, dcid, NULL,
             (void **)&ch)) {
         assert(ch != NULL);
+        ossl_quic_tx_packetiser_add_unvalidated_credit(ch->txp, e->data_len);
         ossl_quic_channel_inject(ch, e);
         return;
     }
@@ -1800,7 +1782,7 @@ static void port_default_packet_handler(QUIC_URXE *e, void *arg,
      */
     if (hdr.token != NULL
         && port_validate_token(&hdr, port, &e->peer,
-               &odcid, &gen_new_token)
+               &odcid, &gen_new_token, &is_retry_token)
             == 0) {
         /*
          * RFC 9000 s 8.1.3
@@ -1814,6 +1796,18 @@ static void port_default_packet_handler(QUIC_URXE *e, void *arg,
          * the request is valid
          */
         if (port->validate_addr == 1) {
+            /*
+             * RFC 9000 s 8.1.2
+             * If we minted this token for a Retry packet, the client has
+             * already processed a Retry and will not accept another one
+             * (RFC 9000 s 17.2.5.2), so sending one would only leave the
+             * client waiting for its idle timeout. The RFC prefers closing
+             * with INVALID_TOKEN, but also allows discarding the packet,
+             * which is what we do here.
+             */
+            if (is_retry_token)
+                goto undesirable;
+
             /*
              * Again: we should consider saving initial encryption level
              * secrets to token here to save some CPU cycles.
@@ -1870,6 +1864,7 @@ static void port_default_packet_handler(QUIC_URXE *e, void *arg,
          * Time to reinject packets from qrx to channel before
          * qrx will be destroyed here.
          */
+        ossl_quic_tx_packetiser_add_unvalidated_credit(new_ch->txp, e->data_len);
         while (ossl_qrx_read_pkt(qrx_src, &qrx_pkt) == 1)
             ossl_quic_channel_inject_pkt(new_ch, qrx_pkt);
         ossl_qrx_update_pn_space(qrx_src, new_ch->qrx);
@@ -1921,9 +1916,9 @@ void ossl_quic_port_raise_net_error(QUIC_PORT *port,
     if (triggering_ch != NULL)
         ossl_quic_channel_raise_net_error(triggering_ch);
 
-    OSSL_LIST_FOREACH(ch, ch, &port->channel_list)
-    if (ch != triggering_ch)
-        ossl_quic_channel_raise_net_error(ch);
+    OSSL_LIST_FOREACH (ch, ch, &port->channel_list)
+        if (ch != triggering_ch)
+            ossl_quic_channel_raise_net_error(ch);
 }
 
 void ossl_quic_port_restore_err_state(const QUIC_PORT *port)
@@ -2044,4 +2039,12 @@ uint64_t ossl_quic_port_get_max_pending_channels(const QUIC_PORT *port)
 void ossl_quic_port_set_max_pending_channels(QUIC_PORT *port, uint64_t max_pending_channels)
 {
     port->max_pending_channels = max_pending_channels;
+}
+
+void ossl_quic_port_set_new_channel_cb(QUIC_PORT *port,
+    ossl_quic_port_new_channel_cb_fn cb,
+    void *arg)
+{
+    port->new_channel_cb = cb;
+    port->new_channel_cb_arg = arg;
 }

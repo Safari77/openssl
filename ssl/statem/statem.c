@@ -17,6 +17,7 @@
 #include "internal/cryptlib.h"
 #include "internal/ssl_unwrap.h"
 #include <openssl/rand.h>
+#include "internal/usdt.h"
 #include "../ssl_local.h"
 #include "statem_local.h"
 #include <assert.h>
@@ -135,6 +136,7 @@ void ossl_statem_clear(SSL_CONNECTION *s)
     ossl_statem_set_in_init(s, 1);
     s->statem.no_cert_verify = 0;
     s->statem.ack_for_retransmit = 0;
+    s->statem.deferred_key_update_state = TLS_ST_BEFORE;
 }
 
 /*
@@ -248,14 +250,20 @@ int ossl_statem_check_finish_init(SSL_CONNECTION *s, int sending)
 {
     /*
      * A client that suppressed 0-RTT keeps SSL_write_early_data() reporting
-     * success while the application streams early data. Any ordinary read,
-     * write, or handshake call waits for the handshake to complete and so ends
-     * that sequence: clear the suppressed flag, after which a further
-     * SSL_write_early_data() returns the normal error instead of masking a
-     * state-machine mistake. The internal SSL_connect() issued from
-     * SSL_write_early_data() runs in the CONNECTING state and is excluded.
+     * success while the application streams early data. An ordinary write or
+     * handshake call ends that sequence: clear the suppressed flag, after
+     * which a further SSL_write_early_data() returns the normal error instead
+     * of masking a state-machine mistake.
+     *
+     * Reads do not end the sequence, since the application may interleave
+     * SSL_read_ex() with SSL_write_early_data() calls.
+     *
+     * The internal SSL_connect() calls made by SSL_write_early_data() either
+     * run in the CONNECTING state, and so are excluded, or set the flag again
+     * afterwards.
      */
     if (!s->server
+        && sending != 0
         && s->ext.early_data_suppressed
         && s->early_data_state == SSL_EARLY_DATA_NONE)
         s->ext.early_data_suppressed = 0;
@@ -390,6 +398,10 @@ static int state_machine(SSL_CONNECTION *s, int server)
     cb = get_callback(s);
 
     st->in_handshake++;
+
+    OSSL_USDT_new_context_with_data(s, "tls::handshake",
+        { "tls::role", OSSL_USDT_STRING(s->server ? "server" : "client") });
+
     if (!SSL_in_init(ssl) || SSL_in_before(ssl)) {
         /*
          * If we are stateless then we already called SSL_clear() - don't do
@@ -435,7 +447,7 @@ static int state_machine(SSL_CONNECTION *s, int server)
                 goto end;
             }
         } else {
-            if ((s->version >> 8) != SSL3_VERSION_MAJOR) {
+            if ((s->version >> 8) != TLS1_VERSION_MAJOR) {
                 SSLfatal(s, SSL_AD_NO_ALERT, ERR_R_INTERNAL_ERROR);
                 goto end;
             }
@@ -735,8 +747,10 @@ static SUB_STATE_RETURN read_state_machine(SSL_CONNECTION *s)
                 return SUB_STATE_ERROR;
 
             case MSG_PROCESS_FINISHED_READING:
-                if (SSL_CONNECTION_IS_DTLS(s)) {
-                    dtls1_stop_timer(s);
+                if (SSL_CONNECTION_IS_DTLS(s)
+                    && !dtls1_stop_timer_for_read_flight(s)) {
+                    check_fatal(s);
+                    return SUB_STATE_ERROR;
                 }
                 return SUB_STATE_FINISHED;
 
@@ -768,8 +782,10 @@ static SUB_STATE_RETURN read_state_machine(SSL_CONNECTION *s)
 
             case WORK_FINISHED_SWAP:
             case WORK_FINISHED_STOP:
-                if (SSL_CONNECTION_IS_DTLS(s)) {
-                    dtls1_stop_timer(s);
+                if (SSL_CONNECTION_IS_DTLS(s)
+                    && !dtls1_stop_timer_for_read_flight(s)) {
+                    check_fatal(s);
+                    return SUB_STATE_ERROR;
                 }
                 return SUB_STATE_FINISHED;
             }
@@ -1023,7 +1039,23 @@ static SUB_STATE_RETURN write_state_machine(SSL_CONNECTION *s)
 int statem_flush(SSL_CONNECTION *s)
 {
     s->rwstate = SSL_WRITING;
-    if (BIO_flush(s->wbio) <= 0) {
+    while (BIO_flush(s->wbio) <= 0) {
+#if !defined(OPENSSL_NO_DTLS) && !defined(OPENSSL_NO_SOCK)
+        /*
+         * A blocking connection created by a DTLS listener waits for the
+         * socket to become writable and flushes again, rather than reporting
+         * a retry. If the wait cannot be performed the listener has failed,
+         * so a retry would never succeed: report a permanent error.
+         */
+        if (SSL_CONNECTION_IS_DTLS(s) && s->d1 != NULL
+            && s->d1->listener != NULL && BIO_should_retry(s->wbio)
+            && ossl_dtls_blocking(SSL_CONNECTION_GET_SSL(s))) {
+            if (ossl_dtls_conn_wait_for_write(SSL_CONNECTION_GET_SSL(s)))
+                continue;
+            BIO_clear_retry_flags(s->wbio);
+            s->statem.error_state = ERROR_STATE_SYSCALL;
+        }
+#endif
         return 0;
     }
     s->rwstate = SSL_NOTHING;
@@ -1085,11 +1117,5 @@ int ossl_statem_export_allowed(SSL_CONNECTION *s)
  */
 int ossl_statem_export_early_allowed(SSL_CONNECTION *s)
 {
-    /*
-     * The early exporter secret is only present on the server if we
-     * have accepted early_data. It is present on the client as long
-     * as we have sent early_data.
-     */
-    return s->ext.early_data == SSL_EARLY_DATA_ACCEPTED
-        || (!s->server && s->ext.early_data != SSL_EARLY_DATA_NOT_SENT);
+    return s->ext.early_exporter_ready;
 }

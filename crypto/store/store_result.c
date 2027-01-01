@@ -76,7 +76,7 @@ struct extracted_param_data_st {
 static int try_name(struct extracted_param_data_st *, OSSL_STORE_INFO **);
 static int try_key(struct extracted_param_data_st *, OSSL_STORE_INFO **,
     OSSL_STORE_CTX *, const OSSL_PROVIDER *,
-    OSSL_LIB_CTX *, const char *);
+    OSSL_LIB_CTX *, const char *, ERR_HANDLE **hdl);
 static int try_cert(struct extracted_param_data_st *, OSSL_STORE_INFO **,
     OSSL_LIB_CTX *, const char *);
 static int try_crl(struct extracted_param_data_st *, OSSL_STORE_INFO **,
@@ -96,6 +96,7 @@ int ossl_store_handle_load_result(const OSSL_PARAM params[], void *arg)
     const char *propq = ctx->properties;
     const OSSL_PARAM *p;
     struct extracted_param_data_st helper_data;
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     memset(&helper_data, 0, sizeof(helper_data));
     helper_data.object_type = OSSL_OBJECT_UNKNOWN;
@@ -132,30 +133,30 @@ int ossl_store_handle_load_result(const OSSL_PARAM params[], void *arg)
      * The helper functions return 0 on actual errors, otherwise 1, even if
      * they didn't fill out |*v|.
      */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     if (*v == NULL && !try_name(&helper_data, v))
         goto err;
-    ERR_pop_to_mark();
-    ERR_set_mark();
-    if (*v == NULL && !try_key(&helper_data, v, ctx, provider, libctx, propq))
+    ERR_HANDLE_pop_to_mark(&hdl);
+    ERR_HANDLE_set_mark(&hdl);
+    if (*v == NULL && !try_key(&helper_data, v, ctx, provider, libctx, propq, &hdl))
         goto err;
-    ERR_pop_to_mark();
-    ERR_set_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
+    ERR_HANDLE_set_mark(&hdl);
     if (*v == NULL && !try_cert(&helper_data, v, libctx, propq))
         goto err;
-    ERR_pop_to_mark();
-    ERR_set_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
+    ERR_HANDLE_set_mark(&hdl);
     if (*v == NULL && !try_crl(&helper_data, v, libctx, propq))
         goto err;
-    ERR_pop_to_mark();
-    ERR_set_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
+    ERR_HANDLE_set_mark(&hdl);
     if (*v == NULL && !try_pkcs12(&helper_data, v, ctx, libctx, propq))
         goto err;
-    ERR_pop_to_mark();
-    ERR_set_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
+    ERR_HANDLE_set_mark(&hdl);
     if (*v == NULL && !try_skey(&helper_data, v, provider, libctx, propq))
         goto err;
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     if (*v == NULL) {
         const char *hint = "";
@@ -173,7 +174,7 @@ int ossl_store_handle_load_result(const OSSL_PARAM params[], void *arg)
 
     return (*v != NULL);
 err:
-    ERR_clear_last_mark();
+    ERR_HANDLE_clear_last_mark(&hdl);
     return 0;
 }
 
@@ -207,7 +208,7 @@ static int try_name(struct extracted_param_data_st *data, OSSL_STORE_INFO **v)
 static EVP_PKEY *try_key_ref(struct extracted_param_data_st *data,
     OSSL_STORE_CTX *ctx,
     const OSSL_PROVIDER *provider,
-    OSSL_LIB_CTX *libctx, const char *propq)
+    OSSL_LIB_CTX *libctx, const char *propq, ERR_HANDLE **hdl)
 {
     EVP_PKEY *pk = NULL;
     EVP_KEYMGMT *keymgmt = NULL;
@@ -219,7 +220,7 @@ static EVP_PKEY *try_key_ref(struct extracted_param_data_st *data,
         return 0;
 
     keymgmt = EVP_KEYMGMT_fetch(libctx, data->data_type, propq);
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(hdl);
     while (keymgmt != NULL && keydata == NULL && try_fallback-- > 0) {
         /*
          * There are two possible cases
@@ -260,16 +261,16 @@ static EVP_PKEY *try_key_ref(struct extracted_param_data_st *data,
             keymgmt = evp_keymgmt_fetch_from_prov((OSSL_PROVIDER *)provider,
                 data->data_type, propq);
             if (keymgmt != NULL) {
-                ERR_pop_to_mark();
-                ERR_set_mark();
+                ERR_HANDLE_pop_to_mark(hdl);
+                ERR_HANDLE_set_mark(hdl);
             }
         }
     }
     if (keydata != NULL) {
-        ERR_pop_to_mark();
+        ERR_HANDLE_pop_to_mark(hdl);
         pk = evp_keymgmt_util_make_pkey(keymgmt, keydata);
     } else {
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(hdl);
     }
     EVP_KEYMGMT_free(keymgmt);
 
@@ -412,7 +413,7 @@ static EVP_PKEY *try_key_value_legacy(struct extracted_param_data_st *data,
 
 static int try_key(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
     OSSL_STORE_CTX *ctx, const OSSL_PROVIDER *provider,
-    OSSL_LIB_CTX *libctx, const char *propq)
+    OSSL_LIB_CTX *libctx, const char *propq, ERR_HANDLE **hdl)
 {
     store_info_new_fn *store_info_new = NULL;
     int harderr = 0;
@@ -423,7 +424,7 @@ static int try_key(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
 
         /* Prefer key by reference than key by value */
         if (data->object_type == OSSL_OBJECT_PKEY && data->ref != NULL) {
-            pk = try_key_ref(data, ctx, provider, libctx, propq);
+            pk = try_key_ref(data, ctx, provider, libctx, propq, hdl);
 
             /*
              * If for some reason we couldn't get a key, it's an error.
@@ -566,9 +567,11 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
     /* There is no specific object type for PKCS12 */
     if (data->object_type == OSSL_OBJECT_UNKNOWN) {
         /* Initial parsing */
-        PKCS12 *p12;
+        PKCS12 *p12 = PKCS12_init_ex(NID_pkcs7_data, libctx, propq);
+        if (p12 == NULL)
+            return 0;
 
-        p12 = d2i_PKCS12(NULL, (const unsigned char **)&data->octet_data,
+        p12 = d2i_PKCS12(&p12, (const unsigned char **)&data->octet_data,
             (long)data->octet_data_size);
 
         if (p12 != NULL) {
@@ -578,6 +581,8 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
             EVP_PKEY *pkey = NULL;
             X509 *cert = NULL;
             STACK_OF(X509) *chain = NULL;
+            STACK_OF(EVP_SKEY) *skeys = NULL;
+            PKCS12_PARSE_CTX *pctx = NULL;
 
             data->object_type = OSSL_OBJECT_PKCS12;
 
@@ -591,7 +596,7 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
             } else {
                 static char prompt_info[] = "PKCS12 import pass phrase";
                 OSSL_PARAM pw_params[] = {
-                    OSSL_PARAM_utf8_string(OSSL_PASSPHRASE_PARAM_INFO,
+                    OSSL_PARAM_utf8_string(OSSL_PASSPHRASE_PARAM_info,
                         prompt_info,
                         sizeof(prompt_info) - 1),
                     OSSL_PARAM_END
@@ -607,7 +612,7 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
                 pass = tpass;
                 /*
                  * ossl_pw_get_passphrase() does not NUL terminate but
-                 * we must do it for PKCS12_parse()
+                 * we must do it for PKCS12_parse_ex()
                  */
                 pass[tpass_len] = '\0';
                 if (!PKCS12_verify_mac(p12, pass, (int)tpass_len)) {
@@ -618,11 +623,19 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
                 }
             }
 
-            if (PKCS12_parse(p12, pass, &pkey, &cert, &chain)) {
+            if ((pctx = PKCS12_PARSE_CTX_new()) == NULL)
+                goto p12_end;
+            PKCS12_PARSE_CTX_set_pkey(pctx, &pkey);
+            PKCS12_PARSE_CTX_set_cert(pctx, &cert);
+            PKCS12_PARSE_CTX_set_ca(pctx, &chain);
+            PKCS12_PARSE_CTX_set_skeys(pctx, &skeys);
+
+            if (PKCS12_parse_ex(p12, pass, pctx, libctx, propq)) {
                 STACK_OF(OSSL_STORE_INFO) *infos = NULL;
                 OSSL_STORE_INFO *osi_pkey = NULL;
                 OSSL_STORE_INFO *osi_cert = NULL;
                 OSSL_STORE_INFO *osi_ca = NULL;
+                OSSL_STORE_INFO *osi_skey = NULL;
 
                 ok = 1; /* Parsing went through correctly! */
 
@@ -645,6 +658,16 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
                         else
                             ok = 0;
                     }
+                    while (ok && sk_EVP_SKEY_num(skeys) > 0) {
+                        EVP_SKEY *sk = sk_EVP_SKEY_value(skeys, 0);
+
+                        if ((osi_skey = OSSL_STORE_INFO_new_SKEY(sk)) != NULL
+                            && sk_EVP_SKEY_shift(skeys) != NULL
+                            && sk_OSSL_STORE_INFO_push(infos, osi_skey) != 0)
+                            osi_skey = NULL;
+                        else
+                            ok = 0;
+                    }
                     while (ok && sk_X509_num(chain) > 0) {
                         X509 *ca = sk_X509_value(chain, 0);
 
@@ -659,15 +682,18 @@ static int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
                 EVP_PKEY_free(pkey);
                 X509_free(cert);
                 OSSL_STACK_OF_X509_free(chain);
+                sk_EVP_SKEY_pop_free(skeys, EVP_SKEY_free);
                 OSSL_STORE_INFO_free(osi_pkey);
                 OSSL_STORE_INFO_free(osi_cert);
                 OSSL_STORE_INFO_free(osi_ca);
+                OSSL_STORE_INFO_free(osi_skey);
                 if (!ok) {
                     sk_OSSL_STORE_INFO_pop_free(infos, OSSL_STORE_INFO_free);
                     infos = NULL;
                 }
                 ctx->cached_info = infos;
             }
+            PKCS12_PARSE_CTX_free(pctx);
         p12_end:
             OPENSSL_cleanse(tpass, sizeof(tpass));
             PKCS12_free(p12);
@@ -710,11 +736,13 @@ static int try_skey(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
 
         keysize = data->ref_size;
         keybytes = (unsigned char *)data->ref;
-        params[0] = OSSL_PARAM_construct_octet_ptr(OSSL_OBJECT_PARAM_REFERENCE,
+        params[0] = OSSL_PARAM_construct_octet_ptr(OSSL_OBJECT_PARAM_reference,
             (void **)&keybytes, keysize);
         params[1] = OSSL_PARAM_construct_end();
 
         skey = EVP_SKEY_import_SKEYMGMT(libctx, skeymgmt, OSSL_SKEYMGMT_SELECT_ALL, params);
+        /* The EVP_SKEY holds its own reference to the SKEYMGMT */
+        EVP_SKEYMGMT_free(skeymgmt);
     }
 
     if (skey != NULL)

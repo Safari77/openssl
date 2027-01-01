@@ -9,7 +9,10 @@
 
 #include <openssl/core_names.h>
 #include <openssl/decoder.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/proverr.h>
+#include "crypto/evp.h"
 #include "crypto/lms.h"
 #include "internal/nelem.h"
 #include "testutil.h"
@@ -232,6 +235,59 @@ end:
     EVP_PKEY_free(key[2]);
     EVP_PKEY_free(key[1]);
     EVP_PKEY_free(key[0]);
+    return ret;
+}
+
+/*
+ * Providers before 4.1 refuse to replace the key material of a key that
+ * already has some with PROV_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE,
+ * later ones with PROV_R_KEY_IMMUTABLE_ONCE_SET.  Either is accepted, so
+ * that the test also passes with the FIPS providers of other branches.
+ *
+ * Returns 1 if the most recent error has one of these reasons, else 0.
+ */
+static int test_immutable_reason(void)
+{
+    int reason = ERR_GET_REASON(ERR_peek_last_error());
+
+    if (reason == PROV_R_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE)
+        return 1;
+    return TEST_int_eq(reason, PROV_R_KEY_IMMUTABLE_ONCE_SET);
+}
+
+/* Keys are immutable once they have a public key */
+static int lms_key_immutable_test(void)
+{
+    int ret = 0;
+    EVP_KEYMGMT *keymgmt = NULL;
+    void *keydata = NULL;
+    LMS_ACVP_TEST_DATA *td = &lms_testdata[1];
+    OSSL_PARAM pub_params[2];
+
+    pub_params[0] = OSSL_PARAM_construct_octet_string(
+        OSSL_PKEY_PARAM_PUB_KEY, (void *)td->pub, td->publen);
+    pub_params[1] = OSSL_PARAM_construct_end();
+
+    if (!TEST_ptr(keymgmt = EVP_KEYMGMT_fetch(libctx, "LMS", propq))
+        || !TEST_ptr(keydata = evp_keymgmt_newdata(keymgmt, NULL))
+        || !TEST_true(evp_keymgmt_import(keymgmt, keydata,
+            OSSL_KEYMGMT_SELECT_PUBLIC_KEY, pub_params)))
+        goto end;
+
+    /* A second import must fail and leave the key as it was */
+    if (!TEST_false(evp_keymgmt_import(keymgmt, keydata,
+            OSSL_KEYMGMT_SELECT_PUBLIC_KEY, pub_params))
+        || !test_immutable_reason()
+        || !TEST_true(evp_keymgmt_has(keymgmt, keydata,
+            OSSL_KEYMGMT_SELECT_PUBLIC_KEY)))
+        goto end;
+
+    ret = 1;
+end:
+    ERR_clear_error();
+    if (keymgmt != NULL)
+        evp_keymgmt_freedata(keymgmt, keydata);
+    EVP_KEYMGMT_free(keymgmt);
     return ret;
 }
 
@@ -594,6 +650,15 @@ int setup_tests(void)
     ADD_TEST(lms_bad_pub_len_test);
     ADD_TEST(lms_key_validate_test);
     ADD_TEST(lms_key_eq_test);
+    /*
+     * FIPS providers enforce the immutability checks from 3.5.11 in 3.5,
+     * 4.0.5 in 4.0 and 4.1.2 on, so only run this test where the provider
+     * (if any) is one of these.
+     */
+    if (fips_provider_version_match(libctx, ">=3.5.11 <3.6.0")
+        || fips_provider_version_match(libctx, ">=4.0.5 <4.1.0")
+        || fips_provider_version_ge(libctx, 4, 1, 2))
+        ADD_TEST(lms_key_immutable_test);
     ADD_TEST(lms_key_decode_test);
     ADD_TEST(lms_pubkey_decoder_test);
     ADD_TEST(lms_pubkey_decoder_fail_test);

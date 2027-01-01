@@ -9,6 +9,7 @@
 
 #include <openssl/core_dispatch.h>
 #include <openssl/core_names.h>
+#include <openssl/err.h>
 #include <openssl/param_build.h>
 #include <openssl/proverr.h>
 #include <openssl/self_test.h>
@@ -19,6 +20,7 @@
 #include "prov/implementations.h"
 #include "prov/providercommon.h"
 #include "prov/provider_ctx.h"
+#include "providers/implementations/keymgmt/keymgmtcommon.inc"
 #include "providers/implementations/keymgmt/slh_dsa_kmgmt.inc"
 
 #ifdef FIPS_MODULE
@@ -132,6 +134,13 @@ static int slh_dsa_import(void *keydata, int selection, const OSSL_PARAM params[
         || !slh_dsa_import_decoder(params, &p))
         return 0;
 
+    /* Once a key has a public component, it is no longer changed */
+    if (ossl_slh_dsa_key_has(key, OSSL_KEYMGMT_SELECT_PUBLIC_KEY)) {
+        ERR_raise_data(ERR_LIB_PROV, PROV_R_KEY_IMMUTABLE_ONCE_SET,
+            "Keys are immutable once key material has been loaded or generated");
+        return 0;
+    }
+
     if ((selection & SLH_DSA_POSSIBLE_SELECTIONS) == 0)
         return 0;
 
@@ -161,7 +170,7 @@ static int key_to_params(SLH_DSA_KEY *key, OSSL_PARAM_BLD *tmpl,
     if (((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0)
         && ossl_slh_dsa_key_get_priv(key) != NULL)
         if (ossl_param_build_set_octet_string(tmpl, NULL,
-                OSSL_PKEY_PARAM_PRIV_KEY,
+                OSSL_PKEY_PARAM_priv_key,
                 ossl_slh_dsa_key_get_priv(key),
                 ossl_slh_dsa_key_get_priv_len(key))
             != 1)
@@ -171,7 +180,7 @@ static int key_to_params(SLH_DSA_KEY *key, OSSL_PARAM_BLD *tmpl,
         return 1;
 
     return ossl_param_build_set_octet_string(tmpl, NULL,
-        OSSL_PKEY_PARAM_PUB_KEY,
+        OSSL_PKEY_PARAM_pub_key,
         ossl_slh_dsa_key_get_pub(key),
         ossl_slh_dsa_key_get_pub_len(key));
 }
@@ -360,7 +369,7 @@ static void *slh_dsa_gen(void *genctx, const char *alg)
     SLH_DSA_KEY *key = NULL;
     SLH_DSA_HASH_CTX *ctx = NULL;
 
-    if (!ossl_prov_is_running())
+    if (!slh_dsa_self_check(gctx->libctx))
         return NULL;
     key = ossl_slh_dsa_key_new(gctx->libctx, gctx->propq, alg);
     if (key == NULL)
@@ -462,7 +471,7 @@ static void slh_dsa_gen_cleanup(void *genctx)
             (void (*)(void))slh_dsa_gen_set_params },                                   \
         { OSSL_FUNC_KEYMGMT_GEN_SETTABLE_PARAMS,                                        \
             (void (*)(void))slh_dsa_gen_settable_params },                              \
-        OSSL_DISPATCH_END                                                               \
+        OSSL_KEYMGMT_FIPS_APPROVED_GEN_DISPATCH_END                                     \
     }
 
 MAKE_KEYMGMT_FUNCTIONS("SLH-DSA-SHA2-128s", sha2_128s);

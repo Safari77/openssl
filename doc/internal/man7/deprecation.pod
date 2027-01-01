@@ -2,6 +2,7 @@
 
 =head1 NAME
 
+OPENSSL_NO_DEPRECATED_4_2, OSSL_DEPRECATEDIN_4_2, OSSL_DEPRECATEDIN_4_2_FOR,
 OPENSSL_NO_DEPRECATED_4_1, OSSL_DEPRECATEDIN_4_1, OSSL_DEPRECATEDIN_4_1_FOR,
 OPENSSL_NO_DEPRECATED_4_0, OSSL_DEPRECATEDIN_4_0, OSSL_DEPRECATEDIN_4_0_FOR,
 OPENSSL_NO_DEPRECATED_3_6, OSSL_DEPRECATEDIN_3_6, OSSL_DEPRECATEDIN_3_6_FOR,
@@ -100,6 +101,16 @@ removal:
 
  /* ... */
  # endif
+
+=head2 Symbol files
+
+The guard decides whether the symbol exists, so add the same feature to
+the symbol's entry in F<util/libcrypto.sym>, or F<util/libssl.sym> for a
+symbol in F<libssl>, with the B<OPENSSL_NO_> prefix removed:
+
+ RSA_new_method                          DEPRECATED_3_0
+
+See L<sym(7)> for the format.
 
 =head2 Implementations to be removed
 

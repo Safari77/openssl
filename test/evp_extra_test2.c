@@ -1537,6 +1537,72 @@ static int test_rsa_pss_sign(void)
     return ret;
 }
 
+/* An X9.31 verification of the given signature has to fail. */
+static int rsa_x931_verify_fails(EVP_PKEY *pkey, const unsigned char *sig,
+    size_t sig_len)
+{
+    EVP_PKEY_CTX *pctx = NULL;
+    unsigned char mdbuf[256 / 8] = { 0 };
+    int ret;
+
+    ret = TEST_ptr(pctx = EVP_PKEY_CTX_new_from_pkey(mainctx, pkey, NULL))
+        && TEST_int_gt(EVP_PKEY_verify_init(pctx), 0)
+        && TEST_int_gt(EVP_PKEY_CTX_set_signature_md(pctx, EVP_sha256()), 0)
+        && TEST_int_gt(EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_X931_PADDING), 0)
+        && TEST_int_eq(EVP_PKEY_verify(pctx, sig, sig_len, mdbuf,
+                           sizeof(mdbuf)),
+            0);
+
+    EVP_PKEY_CTX_free(pctx);
+
+    return ret;
+}
+
+/* A zero result is not required to have an allocated low word. */
+static int test_rsa_x931_verify_zero_sig(void)
+{
+    EVP_PKEY *pkey = NULL;
+    const unsigned char *pdata = keydata[0].kder;
+    unsigned char *sig = NULL;
+    size_t sig_len = 0;
+    int ret;
+
+    ret = TEST_ptr(pkey = d2i_AutoPrivateKey_ex(NULL, &pdata, (long)keydata[0].size,
+                       mainctx, NULL))
+        && TEST_size_t_gt(sig_len = EVP_PKEY_get_size(pkey), 0)
+        && TEST_ptr(sig = OPENSSL_zalloc(sig_len))
+        && rsa_x931_verify_fails(pkey, sig, sig_len);
+
+    OPENSSL_free(sig);
+    EVP_PKEY_free(pkey);
+
+    return ret;
+}
+
+/* n = 1, e = 0 leaves the result zero without allocating any words. */
+static int test_rsa_x931_verify_modulus_one(void)
+{
+    /* SubjectPublicKeyInfo containing RSA n = 1, e = 0. */
+    static const unsigned char spki[] = {
+        0x30, 0x1a, 0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86,
+        0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05,
+        0x00, 0x03, 0x09, 0x00, 0x30, 0x06, 0x02, 0x01,
+        0x01, 0x02, 0x01, 0x00
+    };
+    EVP_PKEY *pkey = NULL;
+    const unsigned char *pdata = spki;
+    unsigned char sig[1] = { 0 };
+    int ret;
+
+    ret = TEST_ptr(pkey = d2i_PUBKEY_ex(NULL, &pdata, sizeof(spki), mainctx,
+                       NULL))
+        && rsa_x931_verify_fails(pkey, sig, sizeof(sig));
+
+    EVP_PKEY_free(pkey);
+
+    return ret;
+}
+
 static int test_evp_md_ctx_dup(void)
 {
     EVP_MD_CTX *mdctx;
@@ -1607,6 +1673,69 @@ end:
     OSSL_LIB_CTX_free(ctx);
     return ret;
 }
+
+#ifndef OPENSSL_NO_ML_KEM
+/*
+ * Provider keys for the PQ algorithms are not reference counted, so the
+ * key exported to a second provider must stay alive while an encapsulation
+ * context made from it is in use, even after the origin key's dirty count
+ * changes and the key is exported to a third provider.  ML-KEM has a
+ * set_params method, so EVP_PKEY_set_params() does change the dirty count.
+ * Run under ASan to see the failure.
+ */
+static int test_pq_export_survives_set_params(void)
+{
+    OSSL_PARAM noparams[] = { OSSL_PARAM_END };
+    OSSL_LIB_CTX *libctx[3] = { NULL, NULL, NULL };
+    EVP_PKEY_CTX *ectx = NULL, *other = NULL, *dctx = NULL;
+    EVP_PKEY *pkey = NULL;
+    unsigned char *wrapped = NULL;
+    unsigned char secret[64], secret2[64];
+    size_t wlen = 0, slen = 0, slen2 = sizeof(secret2);
+    int i, ret = 0;
+
+    for (i = 0; i < 3; i++)
+        if (!TEST_ptr(libctx[i] = OSSL_LIB_CTX_new()))
+            goto end;
+
+    if (!TEST_ptr(pkey = EVP_PKEY_Q_keygen(libctx[0], NULL, "ML-KEM-768"))
+        /* Exported to the second provider */
+        || !TEST_ptr(ectx = EVP_PKEY_CTX_new_from_pkey(libctx[1], pkey, NULL))
+        || !TEST_int_gt(EVP_PKEY_encapsulate_init(ectx, NULL), 0)
+        /* The key does not change, but its dirty count does */
+        || !TEST_true(EVP_PKEY_set_params(pkey, noparams))
+        /* Exported to the third provider */
+        || !TEST_ptr(other = EVP_PKEY_CTX_new_from_pkey(libctx[2], pkey, NULL))
+        || !TEST_int_gt(EVP_PKEY_encapsulate_init(other, NULL), 0))
+        goto end;
+
+    /* The second provider's context must still work */
+    if (!TEST_int_gt(EVP_PKEY_encapsulate(ectx, NULL, &wlen, NULL, &slen), 0)
+        || !TEST_size_t_le(slen, sizeof(secret))
+        || !TEST_ptr(wrapped = OPENSSL_malloc(wlen))
+        || !TEST_int_gt(EVP_PKEY_encapsulate(ectx, wrapped, &wlen, secret,
+                            &slen),
+            0)
+        || !TEST_ptr(dctx = EVP_PKEY_CTX_new_from_pkey(libctx[0], pkey, NULL))
+        || !TEST_int_gt(EVP_PKEY_decapsulate_init(dctx, NULL), 0)
+        || !TEST_int_gt(EVP_PKEY_decapsulate(dctx, secret2, &slen2, wrapped,
+                            wlen),
+            0)
+        || !TEST_mem_eq(secret, slen, secret2, slen2))
+        goto end;
+
+    ret = 1;
+end:
+    OPENSSL_free(wrapped);
+    EVP_PKEY_CTX_free(dctx);
+    EVP_PKEY_CTX_free(other);
+    EVP_PKEY_CTX_free(ectx);
+    EVP_PKEY_free(pkey);
+    for (i = 0; i < 3; i++)
+        OSSL_LIB_CTX_free(libctx[i]);
+    return ret;
+}
+#endif
 
 static int test_evp_md_ctx_serialize(int tstid)
 {
@@ -1869,9 +1998,14 @@ int setup_tests(void)
     ADD_ALL_TESTS(test_PEM_read_bio_negative, OSSL_NELEM(keydata));
     ADD_ALL_TESTS(test_PEM_read_bio_negative_wrong_password, 2);
     ADD_TEST(test_rsa_pss_sign);
+    ADD_TEST(test_rsa_x931_verify_zero_sig);
+    ADD_TEST(test_rsa_x931_verify_modulus_one);
     ADD_TEST(test_evp_md_ctx_dup);
     ADD_TEST(test_evp_md_ctx_copy);
     ADD_TEST(test_evp_md_ctx_copy2);
+#ifndef OPENSSL_NO_ML_KEM
+    ADD_TEST(test_pq_export_survives_set_params);
+#endif
     ADD_ALL_TESTS(test_evp_md_ctx_serialize, 13);
     ADD_ALL_TESTS(test_provider_unload_effective, 2);
 #if !defined OPENSSL_NO_DES && !defined OPENSSL_NO_MD5

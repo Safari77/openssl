@@ -1,5 +1,5 @@
 #! /usr/bin/env perl
-# Copyright 2018-2024 The OpenSSL Project Authors. All Rights Reserved.
+# Copyright 2018-2026 The OpenSSL Project Authors. All Rights Reserved.
 #
 # Licensed under the Apache License 2.0 (the "License").  You may not use
 # this file except in compliance with the License.  You can obtain a copy
@@ -199,7 +199,7 @@ sub feature_filter {
 
     if ($disabled{deprecated}) {
         foreach (@features) {
-            next unless /^DEPRECATEDIN_(\d+)_(\d+)(?:_(\d+))?$/;
+            next unless /^DEPRECATED_(\d+)_(\d+)(?:_(\d+))?$/;
             my $symdep = $1 * 10000 + $2 * 100 + ($3 // 0);
             $verdict = 0 if $config{api} >= $symdep;
             print STDERR "DEBUG: \$symdep = $symdep, \$verdict = $verdict\n"
@@ -309,6 +309,7 @@ _____
         if (platform->can('export2internal')) {
             print "=". platform->export2internal($_->name());
         }
+        print " DATA" if $_->type() eq 'VARIABLE';
         print "\n";
     }
 }

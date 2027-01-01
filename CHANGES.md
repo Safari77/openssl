@@ -30,9 +30,242 @@ OpenSSL Releases
  - [OpenSSL 0.9.x](#openssl-09x)
 
 OpenSSL 4.2
------------
 
 ### Changes between 4.1 and 4.2 [xx XXX xxxx]
+
+ * SSL_verify_client_post_handshake() now fails with an `SSL_R_BAD_WRITE_RETRY`
+   error when called while an application data write is pending retry after
+   `SSL_ERROR_WANT_WRITE`.
+
+   *Viktor Dukhovni*
+
+ * The `s_client` and `s_server` commands can now run with just a private key
+   and no certificate when raw public keys (RFC 7250) are enabled.  The new
+   `-server_cert_type` and `-client_cert_type` options of both commands give
+   explicit control over the advertised certificate types, and the new `s_server`
+   `-no_default_cert` option suppresses the default certificate files without
+   suppressing explicitly named keys and certificates.
+
+   *Viktor Dukhovni*
+
+ * A peer's certificate type extension (RFC 7250) is now processed even
+   when no local certificate type list is configured, as though the local
+   list were just X.509.  When there is no certificate type in common the
+   handshake now fails with an `unsupported_certificate` alert only when the
+   affected certificate would actually be exchanged: optional client
+   authentication proceeds without a CertificateRequest, mismatches on
+   handshakes that exchange no certificate (session resumption, PSK) are
+   ignored, and a post-handshake authentication request that cannot be
+   satisfied fails with `SSL_R_WRONG_CERTIFICATE_TYPE` instead of a
+   misleading "invalid config" error.
+
+   A client that does not send the server certificate type extension is
+   treated as accepting only an X.509 server certificate, so a server whose
+   server certificate type list excludes X.509 now refuses such a client,
+   instead of sending it an X.509 certificate.  Likewise, a client that does
+   not send the client certificate type extension can only send an X.509
+   client certificate, so a server whose client certificate type list
+   excludes X.509 no longer requests one from such a client, and fails the
+   handshake if one is required.
+
+   *Viktor Dukhovni*
+
+ * The hybrid ML-KEM-1024 + X448 TLS key exchange group (KEM) has
+   been registered by IANA under the name "MLKEM1024X448".  This
+   is now supported by OpenSSL TLS implementation under that name.
+   The algorithm is also available under its original OpenSSL 3.5
+   name "X448MLKEM1024".
+
+   The new name is now the primary name of the algorithm, so it is
+   the one returned by `EVP_PKEY_get0_type_name()` and
+   `EVP_KEYMGMT_get0_name()` for these keys.  Code that compares
+   the returned name with "X448MLKEM1024" should instead use
+   `EVP_PKEY_is_a()` or `EVP_KEYMGMT_is_a()`, which accept either
+   name.
+
+   *Viktor Dukhovni*
+
+ * Added `ERR_HANDLE` api to reduce overhead in err stack handling
+
+   *Neil Horman*
+
+ * RFC 3779 path validation is no longer performed by default during
+   certificate verification. Applications that need it must set the new
+   `X509_V_FLAG_RFC3779` verification flag. Without the flag, a certificate
+   with a critical RFC 3779 IP address or AS identifier extension fails
+   verification with `X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION`.
+
+   *Bob Beck*
+
+ * Renamed the misnamed OCSP OIDs `extendedStatus`, `valid` and `path` to
+   `prefSigAlgs`, `extendedRevoke` and `stirTN`. The old macros are kept as
+   deprecated aliases.
+
+   *Jakub Zelenka*
+
+ * Added parameter name pointers for faster `OSSL_PARAM` decoding.
+
+   *Dr Paul Dale*
+
+ * Added TurboSHAKE and KangarooTwelve XOF digest support as per [RFC 9861].
+
+   *Filip Skokan*
+
+ * Added `CRYPTO_new_ex_data_ex()`, an `OSSL_LIB_CTX`-aware variant of
+   `CRYPTO_new_ex_data()`.
+
+   *Richard Levitte*
+
+ * Restored `darwin-ppc{,64}{,-cc}` targets.
+   <!-- https://github.com/openssl/openssl/pull/33585 -->
+
+   *Sergey Fedorov*
+
+ * Deprecated `SSL_copy_session_id()` and `BIO_ssl_copy_session_id()`.
+   Use `SSL_set_session()` to resume a session on a new connection, or
+   `SSL_dup()` to copy an SSL object.
+
+   *Matt Caswell*
+
+ * Added optimized ML-KEM NTT and inverse NTT implementations for AArch64.
+
+   *Shane Lontis*
+
+ * Added the BoringSSL `X509_set1_signature_algo()` and
+   `X509_set1_signature_value()` functions to set the signature algorithm
+   and signature value of a certificate.
+
+   *Bob Beck*
+
+ * Added `BIO_dgram_pair_set0_pcap_file()` which intercepts and writes UDP
+   datagrams exchanged of over `BIO_dgram_pair` bio memory object to file
+   in libpcap format. To enable `BIO_dgram_pair_set0_pcap_file()` the build
+   must be configured with `enable-dgram-pair-pcap` option.
+   <!-- https://github.com/openssl/openssl/pull/32266 -->
+
+   *Alexandr Nedvedicky*
+
+ * Added `SSL_send_fatal_alert()`, which lets an application send a fatal
+   alert on a TLS or DTLS connection and abort it, for example when it detects
+   an error after the handshake that libssl cannot see. RFC 9846 recommends
+   sending an appropriate fatal alert before closing on a fatal error, but
+   until now there was no public API to do so. After the call the connection
+   is in the same failed state as after an internally detected fatal error,
+   and `SSL_shutdown()` does not send a close_notify. The function has the
+   same signature as in BoringSSL and compatible behaviour. It is not
+   supported on QUIC objects.
+
+   *kinchpik*
+
+ * s390x: Disable mod-expo offloading to a crypto card for small exponents.
+   Add a new keyword `cex_min_bits:<bits>` for the `OPENSSL_s390xcap`
+   environment variable to specify the minimum number of bits that the
+   exponent must have to offload the operation to the crypto card.
+   Operations with smaller exponents fall back to software calculation.
+   Mod-expo operations with small exponents are faster in software than
+   via the crypto card. The default minimum exponent size is 2048 bits,
+   but this can be changed via the `OPENSSL_s390xcap` environment variable.
+
+   *Ingo Franzki*
+
+ * Added the `no-buildinfo-cflags` Configure option.  It stops the compiler
+   command line and flags from being recorded in `libcrypto`, which helps
+   reproducible builds across different build environments.
+   `OpenSSL_version(OPENSSL_CFLAGS)` and `openssl version -f` then report
+   `compiler: information not available`.
+   <!-- https://github.com/openssl/openssl/pull/33280 -->
+
+   *Dmitry Misharov*
+
+ * Added optimized ML-DSA NTT for armv8.
+
+   *Shane Lontis*
+
+ * Changed TLS 1.3 clients to offer a PSK, and to attempt 0-RTT early data,
+   only when it can actually be used. A resumption ticket or external PSK is
+   offered only if some offered ciphersuite shares its handshake digest, and
+   0-RTT is attempted only if the first offered PSK's exact ciphersuite and,
+   where recorded, its ALPN protocol are offered and, for a ticket, it has not
+   aged out. When 0-RTT is not viable the client keeps the PSK for a 1-RTT
+   handshake. In particular a client-detected ALPN inconsistency now suppresses
+   0-RTT rather than failing with `SSL_R_INCONSISTENT_EARLY_DATA_ALPN`.
+
+   Fixed TLS 1.3 clients to reject a `psk_use_session` callback PSK whose master
+   key is empty, with `SSL_R_BAD_PSK`, instead of failing later in binder
+   computation.
+
+   *Viktor Dukhovni*
+
+ * The EVP layer now enforces the MAC life-cycle described in
+   life_cycle-mac(7).  `EVP_MAC_update()`, `EVP_MAC_final()` and
+   `EVP_MAC_finalXOF()` fail with an error when called on an `EVP_MAC_CTX`
+   that has not been initialised with `EVP_MAC_init()` or
+   `EVP_MAC_init_SKEY()`, or that has already been finalised and not been
+   re-initialised since.  A failed `EVP_MAC_init()` or `EVP_MAC_init_SKEY()`
+   leaves the context uninitialised.  Supplying the key through
+   `EVP_MAC_CTX_set_params()` initialises the context too: with the
+   `OSSL_MAC_PARAM_KEY` parameter it is equivalent to `EVP_MAC_init()` with
+   a NULL key and the same parameters, for every MAC implementation.
+   <!-- https://github.com/openssl/openssl/pull/33084-->
+
+   *Daniel Kubec*
+
+ * `EVP_SKEY_get0_raw_key()` now accepts a NULL key pointer to retrieve only
+   the key length.  The length is obtained from the `OSSL_SKEY_PARAM_KEY_LENGTH`
+   key parameter without exporting the key, so it is also available for keys
+   that cannot be exported, provided the key management reports it.  The
+   built-in key managements now include this parameter when exporting key
+   parameters.
+   <!-- https://github.com/openssl/openssl/pull/33035 -->
+
+   *Iva Marinova*
+
+ * Added support for deriving several symmetric keys and IVs from a single
+   KDF operation. `EVP_KDF_derive_SKEYs()` performs the derivation and
+   `EVP_KDF_CTX_get1_SKEY()` and `EVP_KDF_CTX_get0_IV()` collect the
+   individual results by purpose, for example "client_cipher_key" or
+   "server_iv". TLS1-PRF and TLS13-KDF implement it, so a TLS 1.2 key block
+   can be produced in one call. The caller names the cipher and MAC the keys
+   are for and the provider chooses the key type accordingly, which lets a
+   provider holding its keys on a token derive them all in a single
+   operation without ever exposing the raw bytes. Providers implement this
+   through the new `OSSL_FUNC_kdf_derive_multi()` and its companion
+   functions.
+   <!-- https://github.com/openssl/openssl/pull/33082 -->
+
+   *Dmitry Belyavskiy*
+
+ * `X509_OBJECT_up_ref_count()` has been deprecated. Despite its name,
+   `X509_OBJECT_up_ref_count()` does not reference count the `X509_OBJECT`
+   itself.  With `X509_OBJECT` being opaque, there is nothing useful
+   an application can do with it.
+   <!-- https://github.com/openssl/openssl/pull/32823 -->
+
+   *Daniel Kubec*
+
+ * Added optimized ML-KEM implementation for x86 platforms that support the
+   AVX2 vector instruction set.
+
+   *Dr Paul Dale*
+
+ * Added the `MLKEM512X25519` and `SecP256r1MLKEM512` hybrid TLS KEMs for the
+   newly assigned IANA codepoints per [draft-rosomakho-tls-ecdhe-mlkem512-00].
+
+   *Viktor Dukhovni*
+
+ * Added public API for `IPAddrBlocks` ([RFC 3779]), mirroring the existing
+   `ASIdentifiers` API: `IPAddrBlocks_new()`, `IPAddrBlocks_free()`,
+   `d2i_IPAddrBlocks()`, `i2d_IPAddrBlocks()`, and the exported
+   `IPAddrBlocks_it` ASN.1 item for use in custom ASN.1 templates
+   (e.g. RPKI Signed Checklist).
+   <!-- https://github.com/openssl/openssl/pull/30430 -->
+
+   *John Claus*
+
+ * Added `X509v3_addr_get_safi`, which gets the SAFI from the IPAddressFamily
+   structure.
+
+   *Nihal Kotte*
 
  * Added AVX-512 and VAES optimizations for AES-CTR mode. Performance for
    large inputs (1024 bytes or more) improved by 2.9x to 3.9x.
@@ -40,8 +273,105 @@ OpenSSL 4.2
 
    *Madan Mohan Manokar*
 
+ * Added support for parsing Java-generated PKCS#12 files containing symmetric
+   keys. The `openssl pkcs12` command can now extract symmetric secret keys
+   from PKCS#12 files created by Java's keytool utility. New API functions
+   `PKCS12_parse_ex()` with `PKCS12_PARSE_CTX` for selective extraction of
+   keys, certificates, and symmetric keys from PKCS#12 files.
+   <!-- https://github.com/openssl/openssl/pull/30973 -->
+
+   *Dmitry Belyavskiy*
+
+ * Added `PKCS12_check_version()` API function, that verifies that the loaded
+   PKCS #12 file has its version in accordance with [RFC 7292 Section 4].
+   The check has been enabled in the `openssl pkcs12` command by default,
+   and can be disabled using the newly introduced `-noversioncheck` option.
+
+   *Shane Lontis*
+
+ * Added the ASCON-AEAD128 cipher as specified in NIST SP 800-232. ASCON-AEAD128
+   provides authenticated encryption with associated data (AEAD) using 128-bit
+   keys, nonces, and tags. The cipher is available through the EVP interface and
+   the default provider. This implementation only supports byte-aligned inputs
+   and full-length tags.
+
+   *Dominic Cunningham, Billy Bob Brumley*
+
+ * The TLS 1.3 server now enforces the RFC 8446 section 9.2 requirement that
+   a ClientHello containing a supported_groups extension also contains a
+   key_share extension and vice versa, aborting the handshake with a
+   missing_extension alert otherwise. Previously a PSK resumption ClientHello
+   that offered psk_ke and carried supported_groups but no key_share was
+   accepted when the server allowed non-DHE PSK key exchange.
+
+   *Paul Grubbs*
+
+ * Added optimized ML-KEM NTT and scalar multiplication operations on `s390x`
+   (with potential reuse for other architectures with 128 bit vector registers).
+
+   *Timo Keller*
+
+ * Added optimized ML-DSA NTT and scalar multiplication operations on `s390x`
+   (with potential reuse for other architectures with 128 bit vector registers).
+
+   *Timo Keller*
+
+ * Deprecated ERR_add_error_data() and ERR_add_error_vdata(). Their `num`
+   argument counts the strings that follow it, nothing verifies that the
+   count is right, and a value larger than the number of arguments actually
+   passed reads beyond them. Use ERR_add_error_txt() to append a single
+   string, or ERR_raise_data() to raise an error carrying formatted text.
+
+   *Bob Beck*
+
+ * Ed25519 now uses base 2^51 arithmetic on supported platforms, making it
+   roughly twice as fast.
+   <!-- https://github.com/openssl/openssl/pull/32777 -->
+
+   *Alex Gaynor*
+
+ * `libcrypto` and `libssl` are instrumented with eBPF probes to trace
+   TLS and crypto usage, in a compatible manner with the
+   [crypto-auditing](https://github.com/latchset/crypto-auditing)
+   project. This is enabled by default if the system has a usable
+   `<sys/sdt.h>` header. Use `no-usdt` to disable the support.
+
+   *Daiki Ueno and Clemens Lang*
+
+ * Raised the minimum required Perl version from 5.10.0 to 5.26.0.  Perl
+   5.26.x is the oldest Perl shipped as the system Perl on maintained
+   platforms (RHEL 8, SLES 15, Ubuntu 18.04).
+
+   *Richard Levitte*
+
+ * Added `OSSL_HPKE_get_suite()`, `OSSL_HPKE_get_public_key_size()`,
+   `OSSL_HPKE_mode_is_supported()`, and `OSSL_HPKE_suite2str()` functions.
+
+   *Shivam Kumar*
+
 OpenSSL 4.1
 -----------
+
+### Changes between 4.1.0 and 4.1.1 [xx XXX xxxx]
+
+ * Fixed excessive memory allocation for incomplete DTLS handshake messages.
+
+   Severity: Low
+
+   Issue summary: A DTLS peer can make a server allocate a buffer of the
+   length claimed in a handshake message header, up to `max_cert_list` bytes,
+   for each of the ten future messages the receive window allows, by sending
+   a few small fragments.
+
+   Impact summary: A remote, unauthenticated peer can cause significant
+   memory pressure on a DTLS server, and possibly a Denial of Service.
+
+   Reported by: Yuqi Qiu (Nankai University AOSP Lab), Xiang Li (Nankai
+   University AOSP Lab) and Joel Sing.
+
+   ([CVE-2026-95690])
+
+   *Ryan Hooper*
 
 ### Changes between 4.0 and 4.1 [xx XXX xxxx]
 
@@ -246,6 +576,31 @@ OpenSSL 4.1
 
    *Bob Beck*
 
+ * Added `ASN1_STRING_set1_data()`, `ASN1_STRING_set1_string()`,
+   and `ASN1_STRING_get_length()` API functions, and deprecated
+   `ASN1_STRING_set()` and `ASN1_STRING_length()`.
+
+   The new setter functions do not append a terminating NUL byte to the newly
+   allocated strings, contrary to historic `ASN1_STRING_set()`'s behaviour,
+   so `ASN1_STRING_get0_data()` may return data not followed
+   by an out-of-`ASN1_STRING_get_length()` bounds NUL byte (whose presence
+   has never been guaranteed there by API contract) in more cases
+   than it used to before.  A future release will switch to the usage
+   of the new APIs internally.
+
+   When OpenSSL is built with `AddressSanitizer` or `MemorySanitizer` support,
+   or is run under Valgrind having been built where the Valgrind headers
+   are installed, the added NUL byte is marked inaccessible, so treating
+   the result of `ASN1_STRING_get0_data()` as a C string (`strlen()`, `%s`,
+   `strdup()` and the like) is reported as an error.  All such uses
+   must be changed to honour `ASN1_STRING_get_length()`. The Valgrind
+   check may be disabled by building with `-DOPENSSL_NO_VALGRIND_CHECK`.
+   <!-- https://github.com/openssl/openssl/pull/31194 -->
+   <!-- https://github.com/openssl/openssl/pull/32829 -->
+   <!-- https://github.com/openssl/openssl/pull/32837 -->
+
+   *Bob Beck*
+
  * Added `CMS_add_standard_smimecap_ex()` API function, which populates
    an `SMIMECapabilities` list using `EVP_CIPHER_fetch()` and `EVP_MD_fetch()`
    so that only algorithms available in the active providers are advertised.
@@ -343,12 +698,6 @@ OpenSSL 4.1
    <!-- https://github.com/openssl/openssl/pull/30709 -->
 
    *Danny Tsen*
-
- * Added optimized ML-DSA NTT operations on `s390x`
-   (or other architectures with 128 bit vector registers).
-   <!-- https://github.com/openssl/openssl/pull/30812 -->
-
-   *Timo Keller*
 
  * Added AVX2-optimized ML-DSA NTT operations on `x86_64`.
    <!-- https://github.com/openssl/openssl/pull/30160 -->
@@ -470,14 +819,6 @@ OpenSSL 4.1
 
    *Adam Tabak*
 
- * Added public API for IPAddrBlocks (RFC 3779), mirroring the existing
-   ASIdentifiers API: `IPAddrBlocks_new()`, `IPAddrBlocks_free()`,
-   `d2i_IPAddrBlocks()`, `i2d_IPAddrBlocks()`, and the exported
-   `IPAddrBlocks_it` ASN.1 item for use in custom ASN.1 templates
-   (e.g. RPKI Signed Checklist).  Fixes issue #18528.
-
-   *John Claus*
-
  * Fixed X.509 verification of certificate chains that use DSA signatures
    with SHA-384 or SHA-512 by registering `dsa_with_SHA384` and
    `dsa_with_SHA512` in the signature-algorithm cross-reference table.
@@ -485,11 +826,27 @@ OpenSSL 4.1
 
    *John Claus*
 
+ * Fixed `CMS_SignerInfo_verify()` to no longer accept signature algorithm
+   identifiers as valid `digestAlgorithms`, in violation of [RFC 5652].
+   <!-- https://github.com/openssl/openssl/pull/32702 -->
+
+   *Jakub Zelenka*
+
  * Fixed reading of binary data (for example, certificates in DER format)
    by `openssl` command from `stdin` on Windows.
    <!-- https://github.com/openssl/openssl/pull/30559 -->
 
    *Milan Brož*
+
+ * Fixed CRL scope checking for certificates without a CRL distribution
+   points extension.  A CRL having an issuing distribution point extension
+   including a name that matches the certificate issuer name or any
+   `issuerAltName` of the certificate is now accepted, as required
+   by the default distribution point rule at the end
+   of [RFC 5280 Section 6.3.3], instead of being rejected
+   with `X509_V_ERR_DIFFERENT_CRL_SCOPE`.
+
+   *Paul Grubbs*
 
  * TLS clients no longer send the TLS padding extension ([RFC 7685]).  It was
    only ever sent when `SSL_OP_TLSEXT_PADDING` was set, to work around
@@ -536,27 +893,6 @@ OpenSSL 4.1
 
    *Shane Lontis*
 
- * Deprecated `ASN1_STRING_set()` and `ASN1_STRING_length()` functions.
-   The replacement functions `ASN1_STRING_set1_data()`
-   or `ASN1_STRING_set1_string()`, and `ASN1_STRING_get_length()` should be used
-   in their place.  This prepares the `ASN1_STRING` type to support modern
-   `size_t` length values in the future.
-
-   The data of an `ASN1_STRING` has never been guaranteed to be
-   NUL-terminated, although some operations terminated it anyway.  A
-   future release will stop doing so; the new setters above already do
-   not add a terminator. When OpenSSL is built with AddressSanitizer
-   or MemorySanitizer, or is run under Valgrind having been built
-   where the Valgrind headers are installed, the added nul byte is
-   marked inaccessible, so treating the result of
-   `ASN1_STRING_get0_data()` as a C string (`strlen()`, `%s`,
-   `strdup()` and the like) is reported as an error.  All such uses
-   must be changed to honour `ASN1_STRING_get_length()`. The Valgrind
-   check may be disabled by building with OPENSSL_NO_VALGRIND_CHECK.
-   <!-- https://github.com/openssl/openssl/pull/31194 -->
-
-   *Bob Beck*
-
  * Deprecated `ASN1_BIT_STRING_name_print()`, `ASN1_BIT_STRING_num_asc()`,
    and `ASN1_BIT_STRING_set_asc()` functions. Refer to the manual
    pages for more information.
@@ -570,10 +906,10 @@ OpenSSL 4.1
 
    *Norbert Pócs*
 
- * Deprecated `CMS_stream()` and `PKCS7_stream()` functions.  These are internal
-   plumbing that leaked into the public API, and no longer return a streaming
-   boundary.  Use `BIO_new_CMS()` or `BIO_new_PKCS7()` to stream CMS and PKCS#7
-   content.
+ * Deprecated `CMS_stream()` and `PKCS7_stream()` API functions.  These
+   are internal plumbing that was unintentionally exposed as the public API,
+   and they no longer return a streaming boundary.  Use `BIO_new_CMS()`
+   or `BIO_new_PKCS7()` to stream CMS and PKCS#7 content.
    <!-- https://github.com/openssl/openssl/pull/32242 -->
 
    *Bob Beck*
@@ -601,17 +937,327 @@ OpenSSL 4.1
 
    *Tomáš Mráz*
 
- * Fixed CRL scope checking for certificates without a CRL distribution
-   points extension. A CRL having an issuing distribution point extension
-   including a name that matches the certificate issuer name or any
-   issuerAltName of the certificate is now accepted, as required
-   by the default distribution point rule at the end of RFC 5280 section 6.3.3,
-   instead of being rejected with X509_V_ERR_DIFFERENT_CRL_SCOPE.
-
-   *Paul Grubbs*
-
 OpenSSL 4.0
 -----------
+
+### Changes between 4.0.2 and 4.0.3 [29 Sep 2026]
+
+ * Fixed DTLS retransmissions of handshake messages from a stale buffer offset.
+
+   Severity: High
+
+   Issue summary: The DTLS retransmission logic does not correctly handle
+   a handshake message write that is suspended part-way through.
+   The retransmitted message can be read past the message buffer
+   and the retransmission overwrites the internal state the suspended write
+   needs to resume correctly.
+
+   Impact summary: The retransmitted message can disclose a heap memory
+   to the peer as plaintext handshake data or cause a crash and a Denial
+   of Service when the read reaches an unmapped memory region.
+
+   Reported by: Laurent Gaffie (secorizon.com).
+
+   ([CVE-2026-84782])
+
+   *Ryan Hooper*
+
+ * Fixed a use-after-free in X.509 extension cache under concurrent use.
+
+   Severity: Moderate
+
+   Issue summary: The first concurrent use of the same X.509 certificate
+   by several threads may cause its cached extension data to be freed
+   while another thread is still using it.
+
+   Impact summary: A remote, unauthenticated peer could crash a multi-threaded
+   TLS client, or a multi-threaded TLS server that requests client certificates,
+   if the first certificate chains built to the same trusted CA certificate
+   are built by several connections at the same time.  This is a use-after-free
+   read, which is likely to crash the process, resulting in a Denial of Service.
+
+   Reported by: Tim Becker (Xint.io) and Aydın Mercan.
+
+   ([CVE-2026-84783])
+   <!-- https://github.com/openssl/openssl/pull/32614 -->
+
+   *Bob Beck*
+
+ * Fixed excessive memory allocation in relative CRLDP processing.
+
+   Severity: Low
+
+   Issue summary: A certificate with many `nameRelativeToCRLIssuer` CRL
+   distribution points causes disproportionate heap growth when OpenSSL caches
+   X.509 extensions.
+
+   Impact summary: Receiving a crafted certificate from a malicious peer
+   can lead to significant memory pressure and possible Denial of Service
+   in clients or in servers that solicit client certificates.
+
+   Reported by: Fuzz0x (ZKSC Institute of Security Research).
+
+   ([CVE-2026-35189])
+
+   *Viktor Dukhovni*
+
+ * Fixed QUIC unvalidated amplification credit may be over-accounted.
+
+   Severity: Low
+
+   Issue summary: The OpenSSL QUIC server, when configured to not perform
+   address validation, can be forced to count incoming packets multiple times
+   in its unvalidated credit computation, leading to a violation
+   of the [RFC 9000] unvalidated connection amplification limit of 3 times
+   the amount of data received.
+
+   Impact summary: A remote attacker, who is able to spoof packets to a server
+   using the OpenSSL QUIC implementation, might use the server
+   for an amplification of a Distributed Denial of Service attack.
+
+   Reported by: Ali Firas and Nikolas Gauder (NVIDIA).
+
+   ([CVE-2026-35191])
+
+   *Neil Horman*
+
+ * Fixed potential CPU DoS via O(n^2) fragment reassembly in QUIC.
+
+   Severity: Low
+
+   Issue summary: The QUIC stream reassembly algorithm performance deteriorates
+   progressively as packets are arriving out of order.  The worst case has
+   a quadratic complexity, proportional to the number of stream frames kept
+   in the buffer for the received stream data.
+
+   Impact summary: A remote QUIC peer that completes the handshake can create
+   a connection-scoped CPU pressure and potentially a Denial of Service using
+   compliant `STREAM` frames inside the advertised receive window, with low
+   attacker bandwidth.
+
+   Reported by: Saku0512 and Opal Wright (Trail of Bits) in collaboration
+   with OpenAI
+
+   ([CVE-2026-42772])
+   <!-- https://github.com/openssl/openssl/pull/32771 -->
+
+   *Alexandr Nedvědický*
+
+ * Fixed a timing side-channel leak in generic elliptic curve scalar
+   multiplication.
+
+   Severity: Low
+
+   Issue summary: The generic elliptic-curve scalar multiplication, used
+   for ECDSA and SM2 signature operations with curves that do not have
+   a dedicated implementation, leaks information about the secret nonce
+   through timing.
+
+   Impact summary: An attacker, who is able to measure signing times, may learn
+   information about the per-signature secret nonce, which over many signatures
+   can, via a Hidden Number Problem (lattice) attack, lead to recovery
+   of the private key.
+
+   Reported by: Alicja Kario and George Pantelakis (Red Hat), based
+   on the report of Youngjae Choi (Korea University).
+
+   ([CVE-2026-54872])
+
+   *Igor Ustinov*
+
+ * Fixed QUIC `STREAM` fragment metadata DoS.
+
+   Severity: Low
+
+   Issue summary: QUIC process may keep memory for QUIC packet buffer
+   for much longer period than necessary.
+
+   Impact summary: Remote peer can exploit this vulnerability by sending
+   maliciously crafted packets, making the local QUIC stack to keep the memory
+   for packet buffers allocated.  The time for which the memory remains
+   allocated is entirely under the control of the potentially malicious remote
+   peer.
+
+   Reported by: Zhen Yan (AntAISecurityLab) and Bhabani Sankar Das.
+
+   ([CVE-2026-54873])
+   <!-- https://github.com/openssl/openssl/pull/32771 -->
+
+   *Alexandr Nedvědický*
+
+ * Fixed non-constant-time SM2 scalar multiplication on ARM64 and RISC-V.
+
+   Severity: Low
+
+   Issue summary: A non-constant-time optimized implementation of scalar
+   point multiplication is used for SM2 private key operations on ARM64
+   and RISC-V platforms.
+
+   Impact summary: An attacker able to measure the time taken by, or to observe
+   the cache-line access pattern of, SM2 signing or decryption on an affected
+   platform can learn information about the secret scalar.
+
+   Reported by: Abhinav Agarwal and Feng Xue.
+
+   ([CVE-2026-54875])
+
+   *Igor Ustinov*
+
+ * Fixed out-of-bounds access after `SSL_set_SSL_CTX()` during a handshake.
+
+   Severity: Low
+
+   Issue summary: A TLS server that calls `SSL_set_SSL_CTX()` to switch
+   a connection to a different `SSL_CTX` part way through a handshake may access
+   memory beyond the end of an internal array if the replacement context knows
+   about more provider signature algorithms than the context the connection was
+   created from.  Applications that never call `SSL_set_SSL_CTX()`
+   are not affected.
+
+   Impact summary: A remote peer may be able to cause a small out-of-bounds
+   read, and, in some circumstances, a fixed-value out-of-bounds write,
+   on the server heap.  This may lead to a Denial of Service.
+
+   Reported by: Filipe Casal (Trail of Bits) in collaboration with OpenAI,
+   Brandon Luo, Luigino Camastra (Aisle Research), and Bhargava Shastry.
+
+   ([CVE-2026-72897])
+
+   *Matt Caswell*
+
+ * Fixed QUIC connection-level flow control was not enforced for streams.
+
+   Severity: Low
+
+   Issue summary: OpenSSL QUIC stack does not enforce connection-level flow
+   control for streams.  Remote peers may send more bytes, as long as they fit
+   within the stream flow control limits.
+
+   Impact summary: A malicious remote peer may exploit the lack of connection
+   flow control for streams to make the QUIC stack receive ~100 MiB of memory
+   instead of 768 KiB (default flow control window size).
+
+   Reported by: Moltenbit, Bhabani Sankar Das, Saiyowa Security Team, mzfr.
+
+   ([CVE-2026-75804])
+
+   *Alexandr Nedvědický*
+
+ * Fixed a NULL pointer dereference in CMP client revocation response handling.
+
+   Severity: Low
+
+   Issue summary: The OpenSSL Certificate Management Protocol (CMP) client
+   that requests a certificate revocation on the basis of a PKCS#10 CSR may
+   dereference a NULL pointer and terminate abnormally when processing a crafted
+   revocation response.
+
+   Impact summary: The NULL pointer dereference happens on a read, which
+   leads to a crash and a Denial of Service for the affected client application.
+
+   Reported by: Bhabani Sankar Das.
+
+   ([CVE-2026-75805])
+
+   *Bhabani Sankar Das and Norbert Pócs*
+
+ * Fixed an unauthenticated and undersized DTLS 1.2 AEAD record causing DoS.
+
+   Severity: Low
+
+   Issue summary: An established DTLS 1.2 association using an AEAD cipher suite
+   can be terminated by a single unauthenticated datagram whose encrypted
+   fragment is shorter than the mandatory explicit IV and authentication tag
+   overhead.
+
+   Impact summary: An attacker who can send a datagram that is routed
+   to an existing DTLS 1.2 association can tear that association down
+   without knowing any key material.  This is a Denial of Service, limited
+   to the targeted association.  There is no memory safety or confidentiality
+   impact.
+
+   Reported by: Mounir IDRASSI.
+
+   ([CVE-2026-75806])
+
+   *Mounir IDRASSI*
+
+ * Fixed a timing side-channel in SM2 signature generation.
+
+   Severity: Low
+
+   Issue summary: SM2 signature generation uses non-constant-time arithmetic
+   on secret values, forming a timing side-channel.
+
+   Impact summary: An attacker able to measure SM2 signing times may learn
+   information about the per-signature secret nonce, which over many signatures
+   can, via a Hidden Number Problem (lattice) attack, lead to recovery
+   of the private key.
+
+   Reported by: Vladimir Tokarev.
+
+   ([CVE-2026-77696])
+
+   *Igor Ustinov and Viktor Dukhovni*
+
+ * Fixed an unbounded `RETIRE_CONNECTION_ID` backlog in QUIC stack
+   implementation.
+
+   Severity: Low
+
+   Issue summary: A malicious remote peer may flood the local QUIC stack
+   with `NEW_CONNECTION_ID` frames by avoiding a limit check on how many
+   connection IDs the remote QUIC stack can use.
+
+   Impact summary: The local QUIC stack sends a `RETIRE_CONN_ID` frame
+   for every `NEW_CONNECTION_ID` frame it receives.  The `RETIRE_CONN_ID`
+   frame is dispatched via the Control Frame Queue (CFQ).  If the remote
+   peer also withholds ACKs, then it can force the local stack to allocate
+   up to ~400 MB (depending on ACK delay).
+
+   Reported by: Bhabani Sankar Das.
+
+   ([CVE-2026-84784])
+
+   *Alexandr Nedvědický*
+
+ * Fixed a bug where `EVP_DecryptFinal()` incorrectly reported a stale success
+   on AES-SIV authentication failure after a previously successful message
+   decryption.
+   <!-- https://github.com/openssl/openssl/pull/31610 -->
+
+   *Abel Thomas*
+
+ * Fixed a regression in base64 encoding BIO filter introduced in OpenSSL 4.0,
+   where incomplete writes down the BIO chain may result in the loss of encoded
+   base64 data.
+   <!-- https://github.com/openssl/openssl/pull/31000 -->
+
+   *Mounir IDRASSI*
+
+ * Fixed a bug in `OSSL_HTTP_get()` that allowed to perform HTTPS-to-HTTP
+   downgrade through a relative redirect.
+   <!-- https://github.com/openssl/openssl/pull/32694 -->
+
+   *Mounir IDRASSI*
+
+ * Changed the OpenSSL FIPS provider so that every algorithm advertised
+   with `fips=yes` property explicitly exposes a `fips-indicator` gettable
+   context parameter, that returns 1 for an approved operation.  The absence
+   of an indicator is no longer interpreted as approval.  Algorithms advertised
+   with `fips=no` property, including X448MLKEM1024, remain unapproved
+   and return 0 when they expose the indicator.
+   <!-- https://github.com/openssl/openssl/pull/32941 -->
+
+   *Shane Lontis and Paul Dale*
+
+ * Changed the compiler flags supplied to MSVC targets to no longer include
+   `/Gs0` (resetting the minimum memory size occupied by local variables
+   for including stack probes to the default value of 4096), as it led
+   to mis-compilation of MD4 C implementation on ARM64.
+   <!-- https://github.com/openssl/openssl/pull/32872 -->
+
+   *Norbert Pócs*
 
 ### Changes between 4.0.1 and 4.0.2 [25 Aug 2026]
 
@@ -1662,8 +2308,9 @@ OpenSSL 4.0
 
    *Bob Beck*
 
- * Added `OSSL_CMP_OPT_PERMIT_TA_IN_EXTRACERTS_FOR_IR` option for `OSSL_CMP_CTX`
-   and a corresponding `-ta_in_ip_extracert` option for the `openssl cmp` command.
+ * Added a `-ta_in_ip_extracert` option for the `openssl cmp` command, that sets
+   `OSSL_CMP_OPT_PERMIT_TA_IN_EXTRACERTS_FOR_IR` option for the `OSSL_CMP_CTX`
+   object.
 
    This work was sponsored by Siemens AG.
 
@@ -24161,6 +24808,8 @@ ndif
 [CVE-2026-34182]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-34182
 [CVE-2026-34183]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-34183
 [CVE-2026-35188]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-35188
+[CVE-2026-35189]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-35189
+[CVE-2026-35191]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-35191
 [CVE-2026-42764]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42764
 [CVE-2026-42765]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42765
 [CVE-2026-42766]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42766
@@ -24169,24 +24818,41 @@ ndif
 [CVE-2026-42769]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42769
 [CVE-2026-42770]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42770
 [CVE-2026-42771]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42771
+[CVE-2026-42772]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-42772
 [CVE-2026-45445]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-45445
 [CVE-2026-45446]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-45446
 [CVE-2026-45447]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-45447
+[CVE-2026-54872]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-54872
+[CVE-2026-54873]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-54873
 [CVE-2026-54874]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-54874
+[CVE-2026-54875]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-54875
 [CVE-2026-54876]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-54876
 [CVE-2026-63072]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-63072
 [CVE-2026-63073]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-63073
 [CVE-2026-63074]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-63074
 [CVE-2026-63075]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-63075
 [CVE-2026-63076]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-63076
+[CVE-2026-72897]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-72897
 [CVE-2026-75803]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-75803
+[CVE-2026-75804]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-75804
+[CVE-2026-75805]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-75805
+[CVE-2026-75806]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-75806
+[CVE-2026-77696]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-77696
+[CVE-2026-84782]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-84782
+[CVE-2026-84783]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-84783
+[CVE-2026-84784]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-84784
+[CVE-2026-95690]: https://openssl-library.org/news/vulnerabilities/#CVE-2026-95690
 [ESV]: https://csrc.nist.gov/Projects/cryptographic-module-validation-program/entropy-validations
 [RFC 2578 (STD 58), section 3.5]: https://datatracker.ietf.org/doc/html/rfc2578#section-3.5
 [RFC 3211]: https://datatracker.ietf.org/doc/html/rfc3211
+[RFC 3779]: https://datatracker.ietf.org/doc/html/rfc3779
 [RFC 4492 Section 5.1.2]: https://datatracker.ietf.org/doc/html/rfc4492#section-5.1.2
 [RFC 5280]: https://datatracker.ietf.org/doc/html/rfc5280
+[RFC 5280 Section 6.3.3]: https://datatracker.ietf.org/doc/html/rfc5280#section-6.3.3
 [RFC 5297]: https://datatracker.ietf.org/doc/html/rfc5297
+[RFC 5652]: https://datatracker.ietf.org/doc/html/rfc5652
 [RFC 7250]: https://datatracker.ietf.org/doc/html/rfc7250
+[RFC 7292 Section 4]: https://datatracker.ietf.org/doc/html/rfc7292#section-4
 [RFC 7685]: https://datatracker.ietf.org/doc/html/rfc7685
 [RFC 7919]: https://datatracker.ietf.org/doc/html/rfc7919
 [RFC 8422]: https://datatracker.ietf.org/doc/html/rfc8422
@@ -24196,14 +24862,17 @@ ndif
 [RFC 8452]: https://datatracker.ietf.org/doc/html/rfc8452
 [RFC 8701]: https://datatracker.ietf.org/doc/html/rfc8701
 [RFC 8998]: https://datatracker.ietf.org/doc/html/rfc8998#name-iana-considerations
+[RFC 9000]: https://datatracker.ietf.org/doc/html/rfc9000
 [RFC 9147]: https://datatracker.ietf.org/doc/html/rfc9147
 [RFC 9149]: https://datatracker.ietf.org/doc/html/rfc9149
 [RFC 9846]: https://datatracker.ietf.org/doc/html/rfc9846
 [RFC 9846 Section 4.3.10]: https://datatracker.ietf.org/doc/html/rfc9846#section-4.3.10
 [RFC 9849]: https://datatracker.ietf.org/doc/html/rfc9849
+[RFC 9861]: https://datatracker.ietf.org/doc/html/rfc9861
 [SECG SEC 1 Section 2.3.4]: https://www.secg.org/sec1-v2.pdf#subsubsection.2.3.4
 [SP 800-132]: https://csrc.nist.gov/pubs/sp/800/132/final
 [SP 800-185]: https://csrc.nist.gov/pubs/sp/800/185/final
 [SP 800-208]: https://csrc.nist.gov/pubs/sp/800/208/final
 [TCG Credential Profiles specification Version 1.2, Section 3.2.7]: https://trustedcomputinggroup.org/wp-content/uploads/Credential_Profiles_V1.2_Level2_Revision8.pdf#page=35
 [tls-hybrid-sm2-mlkem]: https://datatracker.ietf.org/doc/html/draft-yang-tls-hybrid-sm2-mlkem-03#name-iana-considerations
+[draft-rosomakho-tls-ecdhe-mlkem512-00]: https://datatracker.ietf.org/doc/html/draft-rosomakho-tls-ecdhe-mlkem512-00.html

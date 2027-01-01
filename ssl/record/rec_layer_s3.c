@@ -73,6 +73,17 @@ int RECORD_LAYER_reset(RECORD_LAYER *rl)
 {
     int ret;
 
+    /*
+     * Buffered DTLS messages belong to the handshake being abandoned, and
+     * may reference the write record layer that is about to be freed, such
+     * as a ClientHello when SSL_set_connect_state() is called while waiting
+     * for the server's response. Drop them first, and cancel the
+     * retransmission timer along with them so that the application is not
+     * told to keep servicing a timer that has nothing left to retransmit.
+     */
+    if (rl->s->d1 != NULL)
+        dtls1_stop_timer(rl->s);
+
     ret = RECORD_LAYER_clear(rl);
 
     /* We try and reset both record layers even if one fails */
@@ -1178,11 +1189,9 @@ static int rlayer_dtls_get_urxe_packet(void *cbarg, unsigned char **data,
 
     /*
      * Still nothing. In blocking mode this is where the caller waits: the
-     * connection has no BIO of its own to block in, so returning here would
-     * report SSL_ERROR_WANT_READ instead of blocking. Waiting inside this
-     * callback keeps that out of the record layer and the state machine, which
-     * see only a read which took a while, exactly as a blocking BIO would give
-     * them.
+     * connection has no BIO of its own to block in. The record layer and the
+     * state machine see only a read which took a while, as with a blocking
+     * BIO.
      */
     if (urxe == NULL && s->d1->listener != NULL
         && ossl_dtls_blocking(SSL_CONNECTION_GET_SSL(s))
@@ -1217,7 +1226,18 @@ static int rlayer_dtls_block_for_write(void *cbarg)
         || !ossl_dtls_blocking(SSL_CONNECTION_GET_SSL(s)))
         return 0;
 
-    return ossl_dtls_conn_wait_for_write(SSL_CONNECTION_GET_SSL(s));
+    if (ossl_dtls_conn_wait_for_write(SSL_CONNECTION_GET_SSL(s)))
+        return 1;
+
+    /*
+     * The wait could not be performed, so the listener has failed and a retry
+     * would never succeed. Report a permanent error, as statem_flush() does.
+     * SSL_get_error() looks at error_state before the retry flags of the BIO,
+     * so they are left alone: the write BIO is shared by every connection of
+     * the listener.
+     */
+    s->statem.error_state = ERROR_STATE_SYSCALL;
+    return 0;
 }
 #endif
 
@@ -1377,19 +1397,19 @@ int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
     }
 
     /* Parameters that *may* be supported by a record layer if passed */
-    *opts++ = OSSL_PARAM_construct_uint64(OSSL_LIBSSL_RECORD_LAYER_PARAM_OPTIONS,
+    *opts++ = OSSL_PARAM_construct_uint64(OSSL_LIBSSL_RECORD_LAYER_PARAM_options,
         &s->options);
-    *opts++ = OSSL_PARAM_construct_uint32(OSSL_LIBSSL_RECORD_LAYER_PARAM_MODE,
+    *opts++ = OSSL_PARAM_construct_uint32(OSSL_LIBSSL_RECORD_LAYER_PARAM_mode,
         &s->mode);
     if (direction == OSSL_RECORD_DIRECTION_READ) {
-        *opts++ = OSSL_PARAM_construct_size_t(OSSL_LIBSSL_RECORD_LAYER_READ_BUFFER_LEN,
+        *opts++ = OSSL_PARAM_construct_size_t(OSSL_LIBSSL_RECORD_LAYER_read_buffer_len,
             &s->rlayer.default_read_buf_len);
-        *opts++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_READ_AHEAD,
+        *opts++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_read_ahead,
             &s->rlayer.read_ahead);
     } else {
-        *opts++ = OSSL_PARAM_construct_size_t(OSSL_LIBSSL_RECORD_LAYER_PARAM_BLOCK_PADDING,
+        *opts++ = OSSL_PARAM_construct_size_t(OSSL_LIBSSL_RECORD_LAYER_PARAM_block_padding,
             &s->rlayer.block_padding);
-        *opts++ = OSSL_PARAM_construct_size_t(OSSL_LIBSSL_RECORD_LAYER_PARAM_HS_PADDING,
+        *opts++ = OSSL_PARAM_construct_size_t(OSSL_LIBSSL_RECORD_LAYER_PARAM_hs_padding,
             &s->rlayer.hs_padding);
     }
     *opts = OSSL_PARAM_construct_end();
@@ -1412,15 +1432,15 @@ int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
     }
 
     if (use_etm)
-        *set++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_USE_ETM,
+        *set++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_use_etm,
             &use_etm);
 
     if (stream_mac)
-        *set++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_STREAM_MAC,
+        *set++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_stream_mac,
             &stream_mac);
 
     if (tlstree)
-        *set++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_TLSTREE,
+        *set++ = OSSL_PARAM_construct_int(OSSL_LIBSSL_RECORD_LAYER_PARAM_tlstree,
             &tlstree);
 
     /*
@@ -1433,7 +1453,7 @@ int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
         maxfrag = GET_MAX_FRAGMENT_LENGTH(s->session);
 
     if (maxfrag != SSL3_RT_MAX_PLAIN_LENGTH)
-        *set++ = OSSL_PARAM_construct_uint(OSSL_LIBSSL_RECORD_LAYER_PARAM_MAX_FRAG_LEN,
+        *set++ = OSSL_PARAM_construct_uint(OSSL_LIBSSL_RECORD_LAYER_PARAM_max_frag_len,
             &maxfrag);
 
     /*
@@ -1451,7 +1471,7 @@ int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
         max_early_data = ossl_get_max_early_data(s);
 
         if (max_early_data != 0)
-            *set++ = OSSL_PARAM_construct_uint32(OSSL_LIBSSL_RECORD_LAYER_PARAM_MAX_EARLY_DATA,
+            *set++ = OSSL_PARAM_construct_uint32(OSSL_LIBSSL_RECORD_LAYER_PARAM_max_early_data,
                 &max_early_data);
     }
 
@@ -1580,14 +1600,30 @@ int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
 
     /*
      * Free the old record layer if we have one except in the case of DTLS when
-     * writing and there are still buffered sent messages in our queue. In that
-     * case the record layer is still referenced by those buffered messages for
-     * potential retransmit. Only when those buffered messages get freed do we
-     * free the record layer object (see dtls1_hm_fragment_free)
+     * writing and buffered sent messages in our queue were sent with it. In
+     * that case the record layer is still referenced by those buffered
+     * messages for potential retransmit. Only when those buffered messages get
+     * freed do we free the record layer object (see dtls1_clear_sent_buffer).
+     * A record layer that no buffered message was sent with, such as the one
+     * for DTLS 1.3 early data, is freed straight away.
+     *
+     * For a DTLS 1.3 read layer, hand the old one to the new one for
+     * retention instead of freeing it: a retransmission of the message that
+     * caused this epoch bump may still arrive at the old epoch if the ACK we
+     * sent for it was lost, and it needs the old epoch's keys and replay
+     * window to be authenticated (see dtls_get_more_records()).
      */
-    if (!SSL_CONNECTION_IS_DTLS(s)
+    if (SSL_CONNECTION_IS_DTLS13(s)
+        && direction == OSSL_RECORD_DIRECTION_READ
+        && *thismethod != NULL
+        && meth->set_prev_epoch_rl != NULL) {
+        if (!meth->set_prev_epoch_rl(newrl, *thisrl)) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+            return 0;
+        }
+    } else if (!SSL_CONNECTION_IS_DTLS(s)
         || direction == OSSL_RECORD_DIRECTION_READ
-        || pqueue_peek(&s->d1->sent_messages) == NULL) {
+        || !dtls1_sent_buffer_uses_current_wrl(s)) {
         if (*thismethod != NULL && !(*thismethod)->free(*thisrl)) {
             SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
             return 0;
@@ -1616,9 +1652,8 @@ int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
      * For DTLS listener-created connections the peer address must be applied
      * to every record layer as it is created (including the encrypted layers
      * built during the handshake). SSL_set1_initial_peer_addr() only updates
-     * the record layers that exist when it is called, so writes on a later
-     * layer would otherwise fall back to BIO_write() on the shared listener
-     * BIO instead of BIO_sendmmsg() to the peer.
+     * the record layers that exist when it is called. A layer without a peer
+     * address writes with BIO_write() on the shared listener BIO.
      */
 #ifndef OPENSSL_NO_SOCK
     if (SSL_CONNECTION_IS_DTLS(s)

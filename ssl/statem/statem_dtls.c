@@ -111,9 +111,11 @@ static int dtls_ccs_expected(SSL_CONNECTION *s)
     }
 }
 
-static dtls_sent_msg *dtls1_sent_msg_new(size_t msg_len)
+static dtls_sent_msg *dtls1_sent_msg_new(size_t msg_len, size_t body_len,
+    int track_coverage)
 {
-    dtls_sent_msg *msg = OPENSSL_malloc(sizeof(*msg) + msg_len);
+    const size_t bitmask_len = (track_coverage && body_len > 0 ? RSMBLY_BITMASK_SIZE(body_len) : 0);
+    dtls_sent_msg *msg = OPENSSL_malloc(sizeof(*msg) + msg_len + bitmask_len);
 
     if (msg == NULL)
         return NULL;
@@ -123,6 +125,18 @@ static dtls_sent_msg *dtls1_sent_msg_new(size_t msg_len)
     /* zero length msg gets msg->msg_buf == NULL */
     if (msg_len > 0)
         msg->msg_buf = (unsigned char *)(msg + 1);
+
+    /*
+     * body_len > 0 implies msg_len > 0 (msg_len == body_len + headerlen, and
+     * headerlen is never 0), so msg->msg_buf is already set here. Coverage
+     * tracking only means anything for DTLS 1.3, the only version that ever
+     * processes an ACK; older versions never read msg->covered, so don't pay
+     * for the allocation on their behalf.
+     */
+    if (track_coverage && body_len > 0) {
+        msg->covered = msg->msg_buf + msg_len;
+        memset(msg->covered, 0, bitmask_len);
+    }
 
     return msg;
 }
@@ -135,36 +149,164 @@ void dtls1_sent_msg_free(dtls_sent_msg *msg)
     OPENSSL_free(msg);
 }
 
-static hm_fragment *dtls1_hm_fragment_new(size_t frag_len, int reassembly)
+/* A received message with nothing held for it yet */
+static hm_fragment *dtls1_hm_fragment_new(void)
 {
-    const size_t bitmask_len = (reassembly ? RSMBLY_BITMASK_SIZE(frag_len) : 0);
-    hm_fragment *frag = OPENSSL_malloc(sizeof(*frag) + frag_len + bitmask_len);
-
-    if (frag == NULL)
-        return NULL;
-
-    memset(frag, 0, sizeof(*frag));
-
-    /* zero length fragment gets zero frag->fragment */
-    if (frag_len > 0)
-        frag->fragment = (unsigned char *)(frag + 1);
-
-    /* Initialize reassembly bitmask if necessary */
-    if (bitmask_len > 0) {
-        if (frag->fragment == NULL)
-            frag->reassembly = (unsigned char *)(frag + 1);
-        else
-            frag->reassembly = frag->fragment + frag_len;
-
-        memset(frag->reassembly, 0, bitmask_len);
-    }
-
-    return frag;
+    return OPENSSL_zalloc(sizeof(hm_fragment));
 }
 
 void dtls1_hm_fragment_free(hm_fragment *frag)
 {
+    if (frag == NULL)
+        return;
+
+    OPENSSL_free(frag->saved);
+    OPENSSL_free(frag->buf);
     OPENSSL_free(frag);
+}
+
+/* Each saved fragment is preceded by its offset and its length, 3 bytes each */
+#define HM_SAVED_HDR_LEN 6
+
+/* The least a message's saved fragments are given room for */
+#define HM_SAVED_MIN_ALLOC 256
+
+/*
+ * Hold the message in a buffer of the length it claims, with a bitmap of the
+ * bytes received, and move the saved fragments into it. Nothing changes if the
+ * buffer cannot be allocated.
+ */
+static int dtls1_hm_fragment_flatten(SSL_CONNECTION *s, hm_fragment *frag)
+{
+    const size_t msg_len = frag->msg_header.msg_len;
+    const size_t map_len = RSMBLY_BITMASK_SIZE(msg_len);
+    unsigned char *buf = OPENSSL_malloc(msg_len + map_len);
+    unsigned char *covered;
+    size_t pos = 0;
+
+    if (buf == NULL) {
+        /*
+         * The body of the fragment being received has not been read, which
+         * leaves the record in the middle of it, so the connection cannot go
+         * on.
+         */
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
+        return 0;
+    }
+
+    covered = buf + msg_len;
+    memset(covered, 0, map_len);
+
+    /* Each was checked to lie within the message when it was saved */
+    while (pos < frag->saved_len) {
+        const unsigned char *p = frag->saved + pos;
+        size_t off, len;
+
+        n2l3(p, off);
+        n2l3(p, len);
+        memcpy(buf + off, p, len);
+        RSMBLY_BITMASK_MARK(covered, (long)off, (long)(off + len));
+        pos += HM_SAVED_HDR_LEN + len;
+    }
+
+    OPENSSL_free(frag->saved);
+    frag->saved = NULL;
+    frag->saved_len = 0;
+    frag->saved_alloc = 0;
+    frag->buf = buf;
+    frag->covered = covered;
+    return 1;
+}
+
+/* Read and discard the body of a fragment which is not being kept */
+static int dtls1_discard_fragment_body(SSL_CONNECTION *s, size_t frag_len)
+{
+    SSL *ssl = SSL_CONNECTION_GET_SSL(s);
+    unsigned char devnull[256];
+    size_t readbytes;
+
+    while (frag_len) {
+        if (ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, NULL, devnull,
+                frag_len > sizeof(devnull) ? sizeof(devnull) : frag_len, 0,
+                &readbytes)
+            <= 0)
+            return 0;
+        frag_len -= readbytes;
+    }
+    return 1;
+}
+
+/*
+ * Read the body of a fragment which starts at off. Held in a buffer, the body is
+ * read into it where it belongs. Otherwise it is appended to the saved
+ * fragments, with no check for bytes already held: the caller has made the
+ * message be held in a buffer by the time what is saved could be all of it, so
+ * the saved fragments, and the room kept for them, stay within the length the
+ * message claims.
+ */
+static int dtls1_hm_fragment_read(SSL_CONNECTION *s, hm_fragment *frag,
+    size_t off, size_t len)
+{
+    SSL *ssl = SSL_CONNECTION_GET_SSL(s);
+    const size_t msg_len = frag->msg_header.msg_len;
+    size_t readbytes, got, need;
+    unsigned char *p;
+
+    if (frag->buf != NULL) {
+        unsigned char *covered = frag->covered;
+
+        if (ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, NULL,
+                frag->buf + off, len, 0, &readbytes)
+                <= 0
+            || readbytes != len)
+            return 0;
+
+        RSMBLY_BITMASK_MARK(covered, (long)off, (long)(off + len));
+        return 1;
+    }
+
+    need = frag->saved_len + HM_SAVED_HDR_LEN + len;
+    if (!ossl_assert(need <= msg_len)) {
+        /* The body has not been read, so the connection cannot go on */
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+        return 0;
+    }
+
+    if (need > frag->saved_alloc) {
+        /* Grow geometrically, so that many small fragments cost little */
+        size_t alloc = frag->saved_alloc * 2;
+        unsigned char *saved;
+
+        if (alloc < HM_SAVED_MIN_ALLOC)
+            alloc = HM_SAVED_MIN_ALLOC;
+        if (alloc < need)
+            alloc = need;
+        if (alloc > msg_len)
+            alloc = msg_len;
+
+        saved = OPENSSL_realloc(frag->saved, alloc);
+        if (saved == NULL) {
+            /* The body has not been read, so the connection cannot go on */
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
+            return 0;
+        }
+        frag->saved = saved;
+        frag->saved_alloc = alloc;
+    }
+
+    p = frag->saved + frag->saved_len;
+    for (got = 0; got < len; got += readbytes) {
+        readbytes = 0;
+        if (ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, NULL,
+                p + HM_SAVED_HDR_LEN + got, len - got, 0, &readbytes)
+            <= 0)
+            return 0;
+    }
+
+    l2n3(off, p);
+    l2n3(len, p);
+    frag->saved_len = need;
+    return 1;
 }
 
 static int dtls1_write_hm_header(unsigned char *msgheaderstart,
@@ -193,8 +335,21 @@ static int dtls1_write_hm_header(unsigned char *msgheaderstart,
 }
 
 /*
- * send s->init_buf in records of type 'type' (SSL3_RT_HANDSHAKE or
- * SSL3_RT_CHANGE_CIPHER_SPEC)
+ * Take back the room dtls1_do_write() made for a fragment's header, if any, so
+ * that the message is described again as it was when the fragment was started.
+ * Used whenever the fragment is not accepted, so that the next call makes the
+ * room once rather than adding to it.
+ */
+static void dtls1_undo_fragment_header_room(SSL_CONNECTION *s, size_t *room)
+{
+    s->init_off += *room;
+    s->init_num -= *room;
+    *room = 0;
+}
+
+/*
+ * send s->init_buf in records of type 'type' (SSL3_RT_HANDSHAKE,
+ * SSL3_RT_CHANGE_CIPHER_SPEC or SSL3_RT_ACK)
  *
  * When sending a fragmented handshake message this function will re-use
  * s->init_buf->data but overwrite previously sent data to fill out the handshake
@@ -217,10 +372,15 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
     SSL *ssl = SSL_CONNECTION_GET_SSL(s);
     SSL *ussl = SSL_CONNECTION_GET_USER_SSL(s);
     uint8_t saved_payload[DTLS1_HM_HEADER_LENGTH];
+    /* Room made in front of the current fragment for its header, if any */
+    size_t header_room = 0;
     /* msg_len, msg_seq, msg_type are only used for recordtype == SSL3_RT_HANDSHAKE */
     const size_t msg_len = s->d1->w_msg.msg_body_len;
     const unsigned short msg_seq = s->d1->w_msg.msg_seq;
     const unsigned char msg_type = s->d1->w_msg.msg_type;
+    const size_t min_len = recordtype == SSL3_RT_ACK
+        ? DTLS13_ACK_MIN_NONEMPTY_LEN
+        : DTLS1_HM_HEADER_LENGTH + 1;
 
     if (!dtls1_query_mtu(s))
         return -1;
@@ -264,6 +424,7 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
              */
             s->init_off -= DTLS1_HM_HEADER_LENGTH;
             s->init_num += DTLS1_HM_HEADER_LENGTH;
+            header_room = DTLS1_HM_HEADER_LENGTH;
         }
 
         used_len = BIO_wpending(s->wbio) + overhead;
@@ -272,20 +433,19 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
         else
             curr_mtu = 0;
 
-        if (curr_mtu <= DTLS1_HM_HEADER_LENGTH) {
+        if (curr_mtu < min_len) {
             /*
              * grr.. we could get an error if MTU picked was wrong
              */
-            ret = BIO_flush(s->wbio);
-            if (ret <= 0) {
-                s->rwstate = SSL_WRITING;
-                return ret;
-            }
-            if (s->d1->mtu > overhead + DTLS1_HM_HEADER_LENGTH) {
+            ret = statem_flush(s);
+            if (ret <= 0)
+                goto err;
+            if (s->d1->mtu >= overhead + min_len) {
                 curr_mtu = s->d1->mtu - overhead;
             } else {
                 /* Shouldn't happen */
-                return -1;
+                ret = -1;
+                goto err;
             }
         }
 
@@ -306,6 +466,17 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
 
         msgstart = (unsigned char *)&s->init_buf->data[s->init_off];
 
+        if (recordtype == SSL3_RT_ACK) {
+            /* Each record needs a complete vector of record numbers. */
+            if (!ossl_assert(len >= DTLS13_ACK_HEADER_LEN))
+                return -1;
+            len = DTLS13_ACK_HEADER_LEN
+                + ((len - DTLS13_ACK_HEADER_LEN) / DTLS13_RECORD_NUMBER_LEN)
+                    * DTLS13_RECORD_NUMBER_LEN;
+            msgstart[0] = (unsigned char)((len - DTLS13_ACK_HEADER_LEN) >> 8);
+            msgstart[1] = (unsigned char)(len - DTLS13_ACK_HEADER_LEN);
+        }
+
         if (recordtype == SSL3_RT_HANDSHAKE) {
             const size_t fragoff = s->init_off;
             const size_t fraglen = len - DTLS1_HM_HEADER_LENGTH;
@@ -320,12 +491,21 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
 
             if (len < DTLS1_HM_HEADER_LENGTH
                 || !dtls1_write_hm_header(msgstart, msg_type, msg_len,
-                    msg_seq, fragoff, fraglen))
+                    msg_seq, fragoff, fraglen)) {
                 /*
                  * len is so small that we really can't do anything sensible
                  * so fail
                  */
-                return -1;
+                ret = -1;
+                goto err;
+            }
+
+            /*
+             * Recorded so do_dtls1_write() (rec_layer_d1.c) can tag this
+             * fragment's record number with the byte range it covers.
+             */
+            s->d1->w_frag_off = fragoff;
+            s->d1->w_frag_len = fraglen;
         }
 
         ret = dtls1_write_bytes(s, recordtype, msgstart, len,
@@ -341,21 +521,38 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
              * retransmit anything.  continue as if everything is fine and
              * wait for an alert to handle the retransmit
              */
+            ret = -1;
             if (retry && BIO_ctrl(SSL_get_wbio(ssl), BIO_CTRL_DGRAM_MTU_EXCEEDED, 0, NULL) > 0
-                && !(SSL_get_options(ssl) & SSL_OP_NO_QUERY_MTU)
-                && dtls1_query_mtu(s))
-                /* Have one more go */
+                && !(SSL_get_options(ssl) & SSL_OP_NO_QUERY_MTU)) {
+                size_t old_mtu = s->d1->mtu;
+
+                if (!dtls1_query_mtu(s))
+                    goto err;
+                /* If MTU didn't change, retry is meaningless */
+                if (s->d1->mtu == old_mtu)
+                    goto err;
+                /*
+                 * Have one more go. The fragment was not written, so take back
+                 * the room for its header. Going round again makes it once more.
+                 */
+                dtls1_undo_fragment_header_room(s, &header_room);
                 retry = 0;
-            else
-                return -1;
+            } else {
+                goto err;
+            }
         } else {
 
             /*
              * bad if this assert fails, only part of the handshake message
              * got sent.  but why would this happen?
              */
-            if (!ossl_assert(len == written))
-                return -1;
+            if (!ossl_assert(len == written)) {
+                ret = -1;
+                goto err;
+            }
+
+            /* The fragment, header included, has been accepted */
+            header_room = 0;
 
             /*
              * We should not exceed the MTU size. If compression is in use
@@ -407,8 +604,12 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
                     if (!ssl3_finish_mac(s, msgstart, xlen))
                         return -1;
             }
+            if (recordtype == SSL3_RT_ACK && s->msg_callback != NULL)
+                s->msg_callback(1, s->version, recordtype, msgstart, written,
+                    ussl, s->msg_callback_arg);
+
             if (written == s->init_num) {
-                if (s->msg_callback)
+                if (s->msg_callback && recordtype != SSL3_RT_ACK)
                     s->msg_callback(1, s->version, recordtype, s->init_buf->data,
                         s->init_off + s->init_num, ussl,
                         s->msg_callback_arg);
@@ -418,12 +619,19 @@ int dtls1_do_write(SSL_CONNECTION *s, uint8_t recordtype)
 
                 return 1;
             }
+            /* Reuse the last two sent bytes for the next ACK vector length. */
+            if (recordtype == SSL3_RT_ACK)
+                written -= DTLS13_ACK_HEADER_LEN;
             s->init_off += written;
             s->init_num -= written;
-            written -= DTLS1_HM_HEADER_LENGTH;
         }
     }
     return 0;
+
+err:
+    /* The fragment was not written, so don't leave the room for its header made */
+    dtls1_undo_fragment_header_room(s, &header_room);
+    return ret;
 }
 
 int dtls_get_message(SSL_CONNECTION *s, int *mt)
@@ -457,8 +665,11 @@ again:
         return 1;
 
     /* reconstruct message header */
-    dtls1_write_hm_header(rec_data, s->s3.tmp.message_type, s->s3.tmp.message_size,
-        s->d1->r_msg_seq, 0, s->s3.tmp.message_size);
+    if (!dtls1_write_hm_header(rec_data, s->s3.tmp.message_type, s->s3.tmp.message_size,
+            s->d1->r_msg_seq, 0, s->s3.tmp.message_size)) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+        return 0;
+    }
 
     s->d1->r_msg_seq = 0;
 
@@ -570,6 +781,15 @@ static int add_record_to_ack_list(SSL_CONNECTION *sc)
     uint64_t epoch = sc->s3.tmp.record_epoch;
     uint64_t sequence = sc->s3.tmp.record_seq_num;
 
+    /*
+     * Retain at most one maximum-sized ACK record's worth of record numbers.
+     * Check before the duplicate scan to bound the work once the list is full.
+     * Excess records may be omitted from ACKs (RFC 9147, section 7.1).
+     */
+    if (ossl_list_record_number_num(&sc->d1->ack_rec_num)
+        >= (SSL3_RT_MAX_PLAIN_LENGTH - DTLS13_ACK_HEADER_LEN) / DTLS13_RECORD_NUMBER_LEN)
+        return 1;
+
     for (recnum = ossl_list_record_number_head(&sc->d1->ack_rec_num);
         recnum != NULL;
         recnum = ossl_list_record_number_next(recnum)) {
@@ -578,7 +798,7 @@ static int add_record_to_ack_list(SSL_CONNECTION *sc)
             return 1;
     }
 
-    recnum = dtls1_record_number_new(epoch, sequence);
+    recnum = dtls1_record_number_new(epoch, sequence, 0, 0);
 
     if (recnum == NULL)
         return 0;
@@ -664,7 +884,7 @@ static int dtls1_retrieve_buffered_fragment(SSL_CONNECTION *s, size_t *len)
     } while (item == NULL);
 
     /* Don't return if reassembly still in progress */
-    if (frag->reassembly != NULL)
+    if (frag->incomplete)
         return 0;
 
     if (s->d1->handshake_read_seq == frag->msg_header.seq || chretran) {
@@ -675,10 +895,15 @@ static int dtls1_retrieve_buffered_fragment(SSL_CONNECTION *s, size_t *len)
         /* Calls SSLfatal() as required */
         ret = dtls1_preprocess_fragment(s, &frag->msg_header);
 
-        if (ret && frag->msg_header.frag_len > 0) {
+        if (ret) {
             unsigned char *p = (unsigned char *)s->init_buf->data + DTLS1_HM_HEADER_LENGTH;
-            memcpy(&p[frag->msg_header.frag_off], frag->fragment,
-                frag->msg_header.frag_len);
+
+            /*
+             * A complete message is held in a buffer, unless it has no bytes.
+             * It is copied here, now that the handshake buffer is wanted.
+             */
+            if (frag->buf != NULL)
+                memcpy(p, frag->buf, frag->msg_header.msg_len);
         }
 
         dtls1_hm_fragment_free(frag);
@@ -707,19 +932,43 @@ static int dtls1_retrieve_buffered_fragment(SSL_CONNECTION *s, size_t *len)
     }
 }
 
+/*
+ * Whether a fully-received message is already sitting in the reassembly
+ * buffer for the next sequence number we expect, independently of any new
+ * record having just arrived on the wire. dtls1_retrieve_buffered_fragment()
+ * checks this unconditionally on every entry into the read state machine,
+ * but that entry only ever happens as a side effect of a *new*
+ * SSL3_RT_HANDSHAKE/SSL3_RT_ACK record arriving (see dtls1_read_bytes()'s
+ * trampoline) or of a message we just processed ourselves bringing us back
+ * here. Callers use this to decide whether to keep looping instead of
+ * going idle, so a message that arrived out of order and was buffered
+ * ahead of something still missing is not left stranded once that
+ * something finally arrives and is processed in the same call.
+ */
+int dtls1_has_buffered_ready_message(SSL_CONNECTION *s)
+{
+    pitem *item = pqueue_find_u64(&s->d1->rcvd_messages, s->d1->handshake_read_seq);
+    hm_fragment *frag;
+
+    if (item == NULL)
+        return 0;
+    frag = (hm_fragment *)item->data;
+    return !frag->incomplete;
+}
+
 static int dtls1_reassemble_fragment(SSL_CONNECTION *s,
     const struct hm_header_st *msg_hdr)
 {
     hm_fragment *frag = NULL;
     pitem *item = NULL;
-    int i = -1, is_complete;
     size_t frag_len = msg_hdr->frag_len;
-    size_t readbytes;
-    SSL *ssl = SSL_CONNECTION_GET_SSL(s);
+    int is_complete;
 
     if ((msg_hdr->frag_off + frag_len) > msg_hdr->msg_len
-        || msg_hdr->msg_len > dtls1_max_handshake_message_len(s))
+        || msg_hdr->msg_len > dtls1_max_handshake_message_len(s)) {
+        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_EXCESSIVE_MESSAGE_SIZE);
         goto err;
+    }
 
     if (frag_len == 0) {
         return DTLS1_HM_FRAGMENT_RETRY;
@@ -729,62 +978,73 @@ static int dtls1_reassemble_fragment(SSL_CONNECTION *s,
     item = pqueue_find_u64(&s->d1->rcvd_messages, msg_hdr->seq);
 
     if (item == NULL) {
-        frag = dtls1_hm_fragment_new(msg_hdr->msg_len, 1);
-        if (frag == NULL)
+        frag = dtls1_hm_fragment_new();
+        if (frag == NULL) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
             goto err;
+        }
         memcpy(&(frag->msg_header), msg_hdr, sizeof(*msg_hdr));
         frag->msg_header.frag_len = frag->msg_header.msg_len;
         frag->msg_header.frag_off = 0;
+        frag->incomplete = 1;
     } else {
         frag = (hm_fragment *)item->data;
         if (frag->msg_header.msg_len != msg_hdr->msg_len) {
             item = NULL;
             frag = NULL;
+            SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_BAD_LENGTH);
             goto err;
         }
     }
 
     /*
-     * If message is already reassembled, this must be a retransmit and can
-     * be dropped. In this case item != NULL and so frag does not need to be
-     * freed.
+     * If the message is already complete, this must be a retransmit and can be
+     * dropped. In this case item != NULL and so frag does not need to be freed.
      */
-    if (frag->reassembly == NULL) {
-        unsigned char devnull[256];
-
-        while (frag_len) {
-            i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, NULL,
-                devnull,
-                frag_len > sizeof(devnull) ? sizeof(devnull) : frag_len, 0, &readbytes);
-            if (i <= 0)
-                goto err;
-            frag_len -= readbytes;
-        }
+    if (!frag->incomplete) {
+        if (!dtls1_discard_fragment_body(s, frag_len))
+            goto err;
         return DTLS1_HM_FRAGMENT_RETRY;
     }
 
-    /* read the body of the fragment (header has already been read */
-    i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, NULL,
-        frag->fragment + msg_hdr->frag_off,
-        frag_len, 0, &readbytes);
-    if (i <= 0 || readbytes != frag_len)
+    /*
+     * Fragments are saved as received, duplicates included, until what is saved
+     * and this fragment could be all of the message. It is then held in a buffer
+     * of the length it claims, which a duplicate no longer adds to. What is held
+     * for a message is therefore never more than about the bytes received for
+     * it, or the length it claims if that is less, however it is fragmented.
+     */
+    if (frag->buf == NULL
+        && frag->saved_len + HM_SAVED_HDR_LEN + frag_len >= msg_hdr->msg_len
+        && !dtls1_hm_fragment_flatten(s, frag))
         goto err;
 
-    RSMBLY_BITMASK_MARK(frag->reassembly, (long)msg_hdr->frag_off,
-        (long)(msg_hdr->frag_off + frag_len));
-
-    if (!ossl_assert(msg_hdr->msg_len > 0))
+    /* Read the body of the fragment (the header has already been read) */
+    if (!dtls1_hm_fragment_read(s, frag, msg_hdr->frag_off, frag_len))
         goto err;
-    RSMBLY_BITMASK_IS_COMPLETE(frag->reassembly, (long)msg_hdr->msg_len,
-        is_complete);
 
-    if (is_complete)
-        frag->reassembly = NULL;
+    if (!ossl_assert(msg_hdr->msg_len > 0)) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+        goto err;
+    }
+
+    /*
+     * What is saved is always less than the message, so only a message held in
+     * a buffer can be complete, once every bit of the bitmap is set.
+     */
+    if (frag->buf != NULL) {
+        RSMBLY_BITMASK_IS_COMPLETE(frag->covered, (long)msg_hdr->msg_len,
+            is_complete);
+        if (is_complete)
+            frag->incomplete = 0;
+    }
 
     if (item == NULL) {
         item = pitem_new_u64(msg_hdr->seq, frag);
-        if (item == NULL)
+        if (item == NULL) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
             goto err;
+        }
 
         item = pqueue_insert(&s->d1->rcvd_messages, item);
         /*
@@ -793,13 +1053,17 @@ static int dtls1_reassemble_fragment(SSL_CONNECTION *s,
          * would have returned it and control would never have reached this
          * branch.
          */
-        if (!ossl_assert(item != NULL))
+        if (!ossl_assert(item != NULL)) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
             goto err;
+        }
     }
 
     if (dtls_msg_needs_ack(!s->server, msg_hdr->type)
-        && !add_record_to_ack_list(s))
+        && !add_record_to_ack_list(s)) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
         goto err;
+    }
 
     return DTLS1_HM_FRAGMENT_RETRY;
 
@@ -809,7 +1073,34 @@ err:
     return -1;
 }
 
-static int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
+/*
+ * True if the message currently being processed only authenticated because
+ * the read record layer retained a previous epoch's keys for retransmission
+ * recovery -- i.e. it did not actually arrive at the currently active
+ * read epoch. Such a message must never be treated as new content: it may
+ * only, at most, trigger a replacement ACK for something already fully
+ * processed.
+ */
+int dtls_record_from_retained_epoch(SSL_CONNECTION *s)
+{
+    return SSL_CONNECTION_IS_DTLS13(s)
+        && s->s3.tmp.record_epoch != dtls1_get_epoch(s, SSL3_CC_READ);
+}
+
+/*
+ * Server read states where an ACK must not finish the client's flight.
+ * The certificate states are also used during post-handshake authentication.
+ * Callers admitting ACKs must exclude a pending HelloRetryRequest.
+ */
+int dtls13_server_waiting_for_client_flight(OSSL_HANDSHAKE_STATE state)
+{
+    return state == TLS_ST_EARLY_DATA
+        || state == TLS_ST_SR_CERT
+        || state == TLS_ST_SR_COMP_CERT
+        || state == TLS_ST_SR_CERT_VRFY;
+}
+
+int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
     const struct hm_header_st *msg_hdr)
 {
     int i = -1;
@@ -819,8 +1110,10 @@ static int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
     size_t readbytes;
     SSL *ssl = SSL_CONNECTION_GET_SSL(s);
 
-    if ((msg_hdr->frag_off + frag_len) > msg_hdr->msg_len)
+    if ((msg_hdr->frag_off + frag_len) > msg_hdr->msg_len) {
+        SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_EXCESSIVE_MESSAGE_SIZE);
         goto err;
+    }
 
     /* Try to find item in queue, to prevent duplicate entries */
     item = pqueue_find_u64(&s->d1->rcvd_messages, msg_hdr->seq);
@@ -834,10 +1127,17 @@ static int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
 
     /*
      * Discard the message if sequence number was already there, is too far
-     * in the future, already in the queue or if we received a FINISHED
-     * before the SERVER_HELLO, which then must be a stale retransmit.
+     * in the future, already in the queue, if we received a FINISHED
+     * before the SERVER_HELLO (which then must be a stale retransmit), or
+     * if it only authenticated via a retained previous epoch: such a
+     * message must never be buffered for future reassembly and eventually
+     * processed as new content, no matter what sequence number it claims.
      */
-    if (msg_hdr->seq <= s->d1->handshake_read_seq || msg_hdr->seq > s->d1->handshake_read_seq + 10 || item != NULL || (s->d1->handshake_read_seq == 0 && msg_hdr->type == SSL3_MT_FINISHED)) {
+    if (msg_hdr->seq <= s->d1->handshake_read_seq
+        || msg_hdr->seq > s->d1->handshake_read_seq + 10
+        || item != NULL
+        || (s->d1->handshake_read_seq == 0 && msg_hdr->type == SSL3_MT_FINISHED)
+        || dtls_record_from_retained_epoch(s)) {
         unsigned char devnull[256];
 
         while (frag_len) {
@@ -849,15 +1149,23 @@ static int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
             frag_len -= readbytes;
         }
         /*
-         * A lost ACK can cause an already processed post-handshake message to
-         * be retransmitted in a new record. ACK it without processing it again.
+         * A lost ACK can cause an already processed message to be
+         * retransmitted in a new record. ACK it without processing it
+         * again. Epoch 2 is included alongside the post-handshake epochs
+         * (3+) so that a client's Finished, retransmitted after the server
+         * has already moved on to epoch 3, still gets ACKed instead of
+         * silently dropped (see dtls_get_more_records()'s retained
+         * prev_epoch_rl handling, which is what let this record
+         * authenticate at all).
          */
         if (SSL_CONNECTION_IS_DTLS13(s)
-            && s->s3.tmp.record_epoch >= 3
+            && s->s3.tmp.record_epoch >= 2
             && msg_hdr->seq < s->d1->handshake_read_seq
             && dtls_msg_needs_ack(!s->server, msg_hdr->type)) {
-            if (!add_record_to_ack_list(s))
+            if (!add_record_to_ack_list(s)) {
+                SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
                 goto err;
+            }
             s->statem.ack_for_retransmit = 1;
         }
     } else {
@@ -865,34 +1173,48 @@ static int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
             return dtls1_reassemble_fragment(s, msg_hdr);
         }
 
-        if (frag_len > dtls1_max_handshake_message_len(s))
+        if (frag_len > dtls1_max_handshake_message_len(s)) {
+            SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_EXCESSIVE_MESSAGE_SIZE);
             goto err;
+        }
 
-        frag = dtls1_hm_fragment_new(frag_len, 0);
-        if (frag == NULL)
+        frag = dtls1_hm_fragment_new();
+        if (frag == NULL) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
             goto err;
+        }
 
         memcpy(&(frag->msg_header), msg_hdr, sizeof(*msg_hdr));
 
         if (frag_len) {
+            /* A whole message is held in a buffer, with no bitmap needed */
+            frag->buf = OPENSSL_malloc(frag_len);
+            if (frag->buf == NULL) {
+                /* The body has not been read, so the connection cannot go on */
+                SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
+                goto err;
+            }
             /*
              * read the body of the fragment (header has already been read
              */
             i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, NULL,
-                frag->fragment, frag_len, 0,
+                frag->buf, frag_len, 0,
                 &readbytes);
             if (i <= 0 || readbytes != frag_len)
                 goto err;
         }
 
         item = pitem_new_u64(msg_hdr->seq, frag);
-        if (item == NULL)
+        if (item == NULL) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_CRYPTO_LIB);
             goto err;
+        }
 
         if (dtls_msg_needs_ack(!s->server, msg_hdr->type)
             && !add_record_to_ack_list(s)) {
             pitem_free(item);
             item = NULL;
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
             goto err;
         }
 
@@ -905,8 +1227,10 @@ static int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
          * have been processed with |dtls1_reassemble_fragment|, above, or
          * the record will have been discarded.
          */
-        if (!ossl_assert(item != NULL))
+        if (!ossl_assert(item != NULL)) {
+            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
             goto err;
+        }
     }
 
     return DTLS1_HM_FRAGMENT_RETRY;
@@ -1109,8 +1433,14 @@ redo:
      * (or dropped)--no further processing at this time
      * While listening, we accept seq 1 (ClientHello with cookie)
      * although we're still expecting seq 0 (ClientHello)
+     *
+     * A message that only authenticated via a retained previous epoch must
+     * always be routed to dtls1_process_out_of_seq_message(), even when its
+     * claimed sequence number happens to match the next expected one: that
+     * match does not mean this content is actually new.
      */
-    if (msg_hdr.seq != s->d1->handshake_read_seq) {
+    if (msg_hdr.seq != s->d1->handshake_read_seq
+        || dtls_record_from_retained_epoch(s)) {
         if (!s->server
             || msg_hdr.seq != 0
             || s->d1->handshake_read_seq != 1
@@ -1293,6 +1623,65 @@ CON_FUNC_RETURN dtls_construct_ack(SSL_CONNECTION *s, WPACKET *pkt)
     return CON_FUNC_SUCCESS;
 }
 
+/*
+ * If our own KeyUpdate is still awaiting installation of its new write
+ * keys, check whether it -- and everything sent before it -- is now
+ * acknowledged, and install the deferred write key if so. A peer can ACK a
+ * buffered message before it has actually processed the messages that
+ * precede it (rfc9147 section 7), so an ACK of the KeyUpdate itself does
+ * not establish that the peer has processed everything sent before it and
+ * installed the corresponding read keys. Erratum 8047 therefore requires
+ * waiting for every preceding message to be acknowledged too, not just the
+ * KeyUpdate -- a message sent *after* the KeyUpdate (e.g. a ticket) is
+ * unaffected and may remain outstanding.
+ *
+ * This deliberately does not search sent_messages for the KeyUpdate's own
+ * entry: key_update_acked, latched by dtls_process_ack() the instant
+ * coverage of that message completes, already captures whether it is
+ * acknowledged, and key_update_msg_seq -- the handshake message sequence
+ * number captured when it was sent -- identifies which other queued
+ * entries precede it, without depending on its own entry still being in
+ * the queue to do so. That matters because this is called from more than
+ * one place: not just from dtls_process_ack() when an ACK record arrives,
+ * but also from dtls1_stop_timer_for_read_flight(), since a preceding
+ * CertificateRequest can instead be retired implicitly (rfc9147 7.2) by
+ * the next flight, with no ACK record of its own ever involved.
+ *
+ * Returns 0 only on a fatal error installing the key (SSLfatal() already
+ * called); 1 otherwise, including when there was nothing to do.
+ */
+int dtls1_check_deferred_write_key(SSL_CONNECTION *s)
+{
+    pitem *item;
+    piterator iter;
+    int preceding_unacked = 0;
+
+    if (!s->d1->key_update_write_pending || !s->d1->key_update_acked)
+        return 1;
+
+    iter = pqueue_iterator(&s->d1->sent_messages);
+    while ((item = pqueue_next(&iter)) != NULL) {
+        dtls_sent_msg *msg = (dtls_sent_msg *)item->data;
+
+        if (msg->msg_info.msg_seq < s->d1->key_update_msg_seq
+            && !ossl_list_record_number_is_empty(&msg->rec_nums)) {
+            preceding_unacked = 1;
+            break;
+        }
+    }
+
+    if (!preceding_unacked) {
+        s->d1->key_update_write_pending = 0;
+        s->d1->key_update_acked = 0;
+        if (!tls13_update_key(s, 1)) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 MSG_PROCESS_RETURN dtls_process_ack(SSL_CONNECTION *s, PACKET *pkt)
 {
     PACKET record_numbers;
@@ -1323,27 +1712,125 @@ MSG_PROCESS_RETURN dtls_process_ack(SSL_CONNECTION *s, PACKET *pkt)
             return MSG_PROCESS_ERROR;
         }
 
+        /*
+         * RFC 9147 section 7: during the initial handshake, an ACK must be
+         * carried in an epoch at least as high as the record it acknowledges.
+         * Ignore unauthorized entries before changing retransmission state.
+         * After the handshake, sending and receiving epochs can differ.
+         */
+        if (SSL_IS_FIRST_HANDSHAKE(s)
+            && epoch > s->s3.tmp.record_epoch)
+            continue;
+
+        /*
+         * Epoch 2 is the fixed handshake epoch and is never used again once
+         * epoch 3 (the first application epoch) is installed. An ACK that
+         * only authenticated via a retained epoch-2 layer must not be
+         * trusted to cancel retransmission of a post-handshake (epoch 3+)
+         * flight. Retained epochs 3+ are unrestricted: unlike epoch 2, which
+         * is never reissued, each of those epochs was freshly minted by an
+         * SSL_key_update() call and gets superseded by the next one, so a
+         * legitimate delayed ACK can authenticate behind a message's own
+         * recorded epoch with no protocol violation.
+         */
+        if (dtls_record_from_retained_epoch(s)
+            && s->s3.tmp.record_epoch == 2
+            && epoch > 2)
+            continue;
+
         iter = pqueue_iterator(&s->d1->sent_messages);
 
         while ((item = pqueue_next(&iter)) != NULL) {
             dtls_sent_msg *msg = (dtls_sent_msg *)item->data;
             DTLS1_RECORD_NUMBER *recnum;
             DTLS1_RECORD_NUMBER *recnum_next = ossl_list_record_number_head(&msg->rec_nums);
+            int matched = 0;
 
             while ((recnum = recnum_next) != NULL) {
                 recnum_next = ossl_list_record_number_next(recnum_next);
 
                 if (recnum->epoch == epoch && recnum->seqnum == sequence_number) {
+                    /*
+                     * Mark this record's byte range covered *before*
+                     * freeing it -- coverage tracks the message as a whole
+                     * across every transmission round, not just whether
+                     * this one specific record number was ever matched.
+                     *
+                     * The range check guards against a corrupt recorded
+                     * range
+                     */
+                    if (msg->covered != NULL
+                        && recnum->frag_off <= msg->msg_info.msg_body_len
+                        && recnum->frag_len
+                            <= msg->msg_info.msg_body_len - recnum->frag_off)
+                        RSMBLY_BITMASK_MARK(msg->covered, (long)recnum->frag_off,
+                            (long)(recnum->frag_off + recnum->frag_len));
                     ossl_list_record_number_remove(&msg->rec_nums, recnum);
                     OPENSSL_free(recnum);
+                    matched = 1;
+                }
+            }
+
+            /*
+             * RFC 9147 section 7.2 is a per-record rule, but completeness is
+             * per-message: the peer needs every byte of the message, from
+             * any combination of rounds, not just any one matching record.
+             * Once this ACK completes coverage of the whole message, fully
+             * drain rec_nums -- not just the node that matched -- so every
+             * other consumer that keys off list emptiness
+             * (dtls_any_sent_messages_are_missing_acknowledge(),
+             * dtls1_clear_sent_buffer(), ...) sees it retire, even though
+             * other rounds' record numbers may still be sitting unmatched.
+             */
+            if (matched && msg->covered != NULL) {
+                int is_complete;
+
+                RSMBLY_BITMASK_IS_COMPLETE(msg->covered,
+                    (long)msg->msg_info.msg_body_len, is_complete);
+                if (is_complete) {
+                    ossl_list_record_number_elem_free(&msg->rec_nums);
+                    /*
+                     * Latch this immediately, rather than re-discovering it
+                     * later by searching sent_messages for the entry: once
+                     * fully acknowledged, this entry is eligible to be freed
+                     * by dtls1_clear_sent_buffer() at any later, unrelated
+                     * point (e.g. when the peer's own KeyUpdate is
+                     * processed), so its continued presence in the queue
+                     * cannot be relied on below.
+                     */
+                    if (msg->msg_info.msg_type == SSL3_MT_KEY_UPDATE)
+                        s->d1->key_update_acked = 1;
                 }
             }
         }
     }
 
+    if (!dtls1_check_deferred_write_key(s))
+        return MSG_PROCESS_ERROR;
+
     /* Keep the retransmit timer running until the whole flight is ACKed. */
     if (dtls_any_sent_messages_are_missing_acknowledge(s))
         return MSG_PROCESS_CONTINUE_READING;
+
+    /*
+     * This ACK interrupted a server still reading the client's flight.
+     * A complete ACK of our flight does not replace the remaining client
+     * messages. It may arrive before Certificate or be reordered after
+     * Certificate or CertificateVerify. Finishing the read sub-state-machine
+     * here would let write_transition() move to TLS_ST_OK and skip them.
+     */
+    if (s->server
+        && dtls13_server_waiting_for_client_flight(s->statem.pre_ack_hand_state)) {
+        /*
+         * We already know above that nothing is left needing
+         * retransmission, so this only resets timeout state and clears the
+         * (already-empty) sent buffer -- it leaves the read state alone, so
+         * the client's flight, including Finished, is still processed on
+         * return.
+         */
+        dtls1_stop_timer(s);
+        return MSG_PROCESS_CONTINUE_READING;
+    }
 
     return MSG_PROCESS_FINISHED_READING;
 }
@@ -1407,7 +1894,11 @@ int dtls1_read_failed(SSL_CONNECTION *s, int code)
     }
     /* done, no need to send a retransmit */
     if (!SSL_in_init(ssl)) {
-        BIO_set_flags(SSL_get_rbio(ssl), BIO_FLAGS_READ);
+        BIO *rbio = SSL_get_rbio(ssl);
+
+        /* Connections created by a DTLS listener have no rbio */
+        if (rbio != NULL)
+            BIO_set_flags(rbio, BIO_FLAGS_READ);
         return code;
     }
 
@@ -1469,7 +1960,8 @@ int dtls1_buffer_sent_message(SSL_CONNECTION *s, int record_type)
     if (!ossl_assert(s->init_off == 0))
         return 0;
 
-    sent_msg = dtls1_sent_msg_new(s->init_num);
+    sent_msg = dtls1_sent_msg_new(s->init_num, s->d1->w_msg.msg_body_len,
+        SSL_CONNECTION_IS_DTLS13(s));
     if (sent_msg == NULL)
         return 0;
 
@@ -1519,12 +2011,20 @@ int dtls1_retransmit_message(SSL_CONNECTION *s, dtls_sent_msg *sent_msg)
     else
         header_length = DTLS1_HM_HEADER_LENGTH;
 
-    /* Clear the record number list to be acked for retransmitted messages */
-    ossl_list_record_number_elem_free(&sent_msg->rec_nums);
+    /*
+     * Deliberately not clearing rec_nums here: RFC 9147 section 7.2 requires
+     * treating a record as acknowledged if it appears in *any* ACK, so a
+     * late ACK matching an earlier round's record number must still be able
+     * to match something. rec_nums accumulates across every retransmission
+     * round instead; dtls_process_ack() retires entries by tracking byte
+     * range coverage, not by this list ever being reset per round.
+     */
 
     memcpy(s->init_buf->data, sent_msg->msg_buf,
         sent_msg->msg_info.msg_body_len + header_length);
     s->init_num = sent_msg->msg_info.msg_body_len + header_length;
+    /* Always retransmit from the start, not wherever init_off was left */
+    s->init_off = 0;
 
     memcpy(&s->d1->w_msg, &sent_msg->msg_info, sizeof(sent_msg->msg_info));
 
@@ -1545,6 +2045,24 @@ int dtls1_retransmit_message(SSL_CONNECTION *s, dtls_sent_msg *sent_msg)
     s->rlayer.wrlmethod->set1_bio(s->rlayer.wrl, s->wbio);
 
     ret = dtls1_do_write(s, sent_msg->msg_info.record_type);
+
+    /*
+     * If the message was retransmitted through a write record layer that is
+     * no longer the current one, the retransmission used up record sequence
+     * numbers that the current layer does not know about. This only matters
+     * for a ClientHello: it is retransmitted through the epoch 0 layer after
+     * the client has switched to the early data layer, and a ClientHello sent
+     * after a HelloRetryRequest must not reuse any of those sequence numbers.
+     * Keep the saved epoch 0 sequence number up to date for that case.
+     */
+    if (s->rlayer.wrl != saved_state.wrl) {
+        uint64_t epoch, seq;
+
+        if (s->rlayer.wrlmethod->get_epoch(s->rlayer.wrl, &epoch) == 1
+            && epoch == 0
+            && s->rlayer.wrlmethod->get_sequence(s->rlayer.wrl, &seq) == 1)
+            s->rlayer.wlayer_epoch_zero_sequence = seq;
+    }
 
     /* restore current state */
     s->rlayer.wrlmethod = saved_state.wrlmethod;

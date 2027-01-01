@@ -31,8 +31,13 @@
 #include "crypto/x509.h"
 #include "x509_local.h"
 
-/* CRL score values */
+/*
+ * Defines the maximum number of relative dist points
+ * a certificate allows
+ */
+#define MAX_DP_NAMES 16
 
+/* CRL score values */
 #define CRL_SCORE_NOCRITICAL 0x100 /* No unhandled critical extensions */
 #define CRL_SCORE_SCOPE 0x080 /* certificate is within CRL scope */
 #define CRL_SCORE_TIME 0x040 /* CRL times valid */
@@ -71,9 +76,10 @@ static int check_sig_level(X509_STORE_CTX *ctx, X509 *cert);
 static int check_curve(X509 *cert);
 
 static int get_crl_score(X509_STORE_CTX *ctx, X509 **pissuer,
-    unsigned int *preasons, X509_CRL *crl, X509 *x);
+    unsigned int *preasons, X509_CRL *crl, X509 *x, STACK_OF(X509_NAME) **crldp_names,
+    int *vfy_cb_err);
 static int get_crl_delta(X509_STORE_CTX *ctx,
-    X509_CRL **pcrl, X509_CRL **pdcrl, X509 *x);
+    X509_CRL **pcrl, X509_CRL **pdcrl, X509 *x, int *vfy_cb_err);
 static void get_delta_sk(X509_STORE_CTX *ctx, X509_CRL **dcrl,
     int *pcrl_score, X509_CRL *base,
     STACK_OF(X509_CRL) *crls);
@@ -82,13 +88,15 @@ static void crl_akid_check(X509_STORE_CTX *ctx, X509_CRL *crl, X509 **pissuer,
 static int matching_crl_issuer_and_akid(const X509_CRL *crl,
     const X509 *issuer, const X509_NAME *crl_issuer_name);
 static int crl_crldp_check(X509 *x, X509_CRL *crl, int crl_score,
-    unsigned int *preasons);
+    unsigned int *preasons, STACK_OF(X509_NAME) **crldp_names,
+    int *vfy_cb_err);
 static int check_crl_path(X509_STORE_CTX *ctx, X509 *x);
 static int check_crl_chain(X509_STORE_CTX *ctx,
     STACK_OF(X509) *cert_path,
     STACK_OF(X509) *crl_path);
 
 static int internal_verify(X509_STORE_CTX *ctx);
+static X509_NAME *crldp_full_name(const X509 *x, const DIST_POINT *dp);
 
 static int null_callback(int ok, X509_STORE_CTX *e)
 {
@@ -128,12 +136,13 @@ static int lookup_cert_match(X509 **result, X509_STORE_CTX *ctx, X509 *x)
     STACK_OF(X509) *certs;
     X509 *xtmp = NULL;
     int i, ret;
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     *result = NULL;
     /* Lookup all certs with matching subject name */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     certs = ctx->lookup_certs(ctx, X509_get_subject_name(x));
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
     if (certs == NULL)
         return -1;
 
@@ -282,10 +291,12 @@ static int verify_chain(X509_STORE_CTX *ctx)
 
 #ifndef OPENSSL_NO_RFC3779
     /* RFC 3779 path validation, now that CRL check has been done */
-    if ((ok = X509v3_asid_validate_path(ctx)) <= 0)
-        return ok;
-    if ((ok = X509v3_addr_validate_path(ctx)) <= 0)
-        return ok;
+    if ((ctx->param->flags & X509_V_FLAG_RFC3779) != 0) {
+        if ((ok = X509v3_asid_validate_path(ctx)) <= 0)
+            return ok;
+        if ((ok = X509v3_addr_validate_path(ctx)) <= 0)
+            return ok;
+    }
 #endif
 
     /* If we get this far evaluate policies */
@@ -595,6 +606,28 @@ static int check_purpose(X509_STORE_CTX *ctx, X509 *x, int purpose, int depth,
     return verify_cb_cert(ctx, x, depth, X509_V_ERR_INVALID_PURPOSE);
 }
 
+/*
+ * Returns 1 if |x| has a critical RFC 3779 extension and RFC 3779 path
+ * validation is not enabled, 0 otherwise.
+ */
+static int has_unhandled_rfc3779_ext(const X509_STORE_CTX *ctx, const X509 *x)
+{
+#if !defined(OPENSSL_NO_RFC3779)
+    static const int nids[] = { NID_sbgp_ipAddrBlock, NID_sbgp_autonomousSysNum };
+    size_t i;
+
+    if ((ctx->param->flags & X509_V_FLAG_RFC3779) != 0)
+        return 0;
+    for (i = 0; i < OSSL_NELEM(nids); i++) {
+        int loc = X509_get_ext_by_NID(x, nids[i], -1);
+
+        if (loc >= 0 && X509_EXTENSION_get_critical(X509_get_ext(x, loc)))
+            return 1;
+    }
+#endif /* !defined(OPENSSL_NO_RFC3779) */
+    return 0;
+}
+
 /*-
  * Check extensions of a cert chain for consistency with the supplied purpose.
  * Sadly, returns 0 also on internal error in ctx->verify_cb().
@@ -632,7 +665,8 @@ static int check_extensions(X509_STORE_CTX *ctx)
         CB_FAIL_IF((x->ex_flags & EXFLAG_DUPLICATE) != 0,
             ctx, x, i, X509_V_ERR_DUPLICATE_EXTENSION);
         CB_FAIL_IF((ctx->param->flags & X509_V_FLAG_IGNORE_CRITICAL) == 0
-                && (x->ex_flags & EXFLAG_CRITICAL) != 0,
+                && ((x->ex_flags & EXFLAG_CRITICAL) != 0
+                    || has_unhandled_rfc3779_ext(ctx, x)),
             ctx, x, i, X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION);
         CB_FAIL_IF(!allow_proxy_certs && (x->ex_flags & EXFLAG_PROXY) != 0,
             ctx, x, i, X509_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED);
@@ -1389,6 +1423,49 @@ end:
 }
 #endif
 
+/**
+ * @brief builds a stack of crldp full names from relative distribution points
+ * @param cert - The certificate to build full crldp names for
+ * @returns - a stack of X509_NAME structs, indexed in parallel with cert->crldp
+ * @returns NULL if an error occurred, such as trying to build more than MAX_DP_NAMES
+ * full names from relative distribution points
+ */
+static STACK_OF(X509_NAME) *get_crldp_full_names(const X509 *cert)
+{
+    int i;
+    STACK_OF(X509_NAME) *crldp_names = NULL;
+    DIST_POINT *dp;
+    X509_NAME *dp_name;
+    int full_names = 0;
+
+    crldp_names = sk_X509_NAME_new_reserve(NULL, sk_DIST_POINT_num(cert->crldp));
+    if (crldp_names == NULL)
+        return NULL;
+
+    for (i = 0; i < sk_DIST_POINT_num(cert->crldp); i++) {
+        dp = sk_DIST_POINT_value(cert->crldp, i);
+        if (dp->distpoint != NULL && dp->distpoint->type == 1) {
+            if (full_names >= MAX_DP_NAMES) {
+                ERR_raise_data(ERR_LIB_X509, X509_R_INVALID_DISTPOINT, "Too many relative dist points in certificate");
+                goto err;
+            }
+            full_names++;
+            dp_name = crldp_full_name(cert, dp);
+            if (dp_name == NULL)
+                goto err;
+        } else {
+            dp_name = NULL;
+        }
+
+        if (!sk_X509_NAME_push(crldp_names, dp_name))
+            goto err;
+    }
+    return crldp_names;
+err:
+    sk_X509_NAME_pop_free(crldp_names, X509_NAME_free);
+    return NULL;
+}
+
 /* Sadly, returns 0 also on internal error. */
 static int check_cert_crl(X509_STORE_CTX *ctx)
 {
@@ -1396,6 +1473,8 @@ static int check_cert_crl(X509_STORE_CTX *ctx)
     int ok = 0;
     int cnum = ctx->error_depth;
     X509 *x = sk_X509_value(ctx->chain, cnum);
+    STACK_OF(X509_NAME) *crldp_names = NULL;
+    int vfy_cb_err = X509_V_OK;
 
     ctx->current_cert = x;
     ctx->current_issuer = NULL;
@@ -1419,16 +1498,23 @@ static int check_cert_crl(X509_STORE_CTX *ctx)
             ok = ctx->get_crl(ctx, &crl, x);
             if (crl != NULL) {
                 ctx->current_crl_score = get_crl_score(ctx, &crl_issuer,
-                    &reasons, crl, x);
+                    &reasons, crl, x, &crldp_names, &vfy_cb_err);
+                if (vfy_cb_err != X509_V_OK) {
+                    ok = verify_cb_crl(ctx, vfy_cb_err);
+                    goto done;
+                }
                 ctx->current_issuer = crl_issuer;
                 ctx->current_reasons = reasons;
             }
         } else {
-            ok = get_crl_delta(ctx, &crl, &dcrl, x);
+            ok = get_crl_delta(ctx, &crl, &dcrl, x, &vfy_cb_err);
         }
         /* If error looking up CRL, nothing we can do except notify callback */
         if (!ok) {
-            ok = verify_cb_crl(ctx, X509_V_ERR_UNABLE_TO_GET_CRL);
+            if (vfy_cb_err == X509_V_OK)
+                vfy_cb_err = X509_V_ERR_UNABLE_TO_GET_CRL;
+
+            ok = verify_cb_crl(ctx, vfy_cb_err);
             goto done;
         }
 
@@ -1471,7 +1557,7 @@ static int check_cert_crl(X509_STORE_CTX *ctx)
 done:
     X509_CRL_free(crl);
     X509_CRL_free(dcrl);
-
+    sk_X509_NAME_pop_free(crldp_names, X509_NAME_free);
     ctx->current_crl = NULL;
     return ok;
 }
@@ -1531,7 +1617,8 @@ int ossl_x509_check_crl_time(X509_STORE_CTX *ctx, X509_CRL *crl, int notify)
 
 static int get_crl_sk(X509_STORE_CTX *ctx, X509_CRL **pcrl, X509_CRL **pdcrl,
     X509 **pissuer, int *pscore, unsigned int *preasons,
-    STACK_OF(X509_CRL) *crls)
+    STACK_OF(X509_CRL) *crls, STACK_OF(X509_NAME) **crldp_names,
+    int *vfy_cb_err)
 {
     int i, crl_score, best_score = *pscore;
     unsigned int reasons, best_reasons = 0;
@@ -1542,7 +1629,11 @@ static int get_crl_sk(X509_STORE_CTX *ctx, X509_CRL **pcrl, X509_CRL **pdcrl,
     for (i = 0; i < sk_X509_CRL_num(crls); i++) {
         crl = sk_X509_CRL_value(crls, i);
         reasons = *preasons;
-        crl_score = get_crl_score(ctx, &crl_issuer, &reasons, crl, x);
+
+        crl_score = get_crl_score(ctx, &crl_issuer, &reasons, crl, x, crldp_names, vfy_cb_err);
+        if (*vfy_cb_err != X509_V_OK)
+            return 0;
+
         if (crl_score < best_score || crl_score == 0)
             continue;
         /* If current CRL is equivalent use it if it is newer */
@@ -1620,6 +1711,9 @@ static int crl_extension_match(X509_CRL *a, X509_CRL *b, int nid)
 /* See if a base and delta are compatible */
 static int check_delta_base(X509_CRL *delta, X509_CRL *base)
 {
+    /* A CRL that failed to decode fully cannot be processed */
+    if ((delta->flags & EXFLAG_INVALID) != 0)
+        return 0;
     /* Delta CRL must be a delta */
     if (delta->base_crl_number == NULL)
         return 0;
@@ -1678,21 +1772,74 @@ static void get_delta_sk(X509_STORE_CTX *ctx, X509_CRL **dcrl, int *pscore,
     *dcrl = NULL;
 }
 
-/*
- * For a given CRL return how suitable it is for the supplied certificate
- * 'x'. The return value is a mask of several criteria. If the issuer is not
- * the certificate issuer this is returned in *pissuer. The reasons mask is
- * also used to determine if the CRL is suitable: if no new reasons the CRL
- * is rejected, otherwise reasons is updated.
+/**
+ * @brief Score a candidate CRL for suitability in checking a certificate.
+ *
+ * Evaluates @p crl as a possible base CRL for determining the revocation
+ * status of @p x and returns a bitmask of CRL_SCORE_* flags describing how
+ * well it matches. A return of 0 means the CRL is unusable and must not be
+ * selected.
+ *
+ * The CRL is rejected outright (score 0) if any of the following hold:
+ *  - it failed to decode fully (EXFLAG_INVALID);
+ *  - its issuingDistributionPoint extension is invalid (IDP_INVALID);
+ *  - it is a delta CRL (has a BaseCRLNumber). Deltas are considered
+ *    separately by get_delta_sk() once a base CRL has been chosen;
+ *  - it is indirect or carries onlySomeReasons, and
+ *    X509_V_FLAG_EXTENDED_CRL_SUPPORT is not set in @p ctx;
+ *  - it carries onlySomeReasons that add nothing to @p *preasons;
+ *  - its issuer name differs from the certificate's issuer and it is not
+ *    an indirect CRL;
+ *  - its issuing certificate cannot be located via the AKID check;
+ *  - its distribution point scope covers no reasons not already in
+ *    @p *preasons.
+ *
+ * Otherwise the following bits may be set in the result:
+ *  - CRL_SCORE_ISSUER_NAME: CRL issuer name equals the cert issuer name;
+ *  - CRL_SCORE_NOCRITICAL:  CRL has no unhandled critical extensions;
+ *  - CRL_SCORE_TIME:        CRL is within its validity period;
+ *  - CRL_SCORE_AKID (and related issuer bits): set by crl_akid_check();
+ *  - CRL_SCORE_SCOPE:       CRL distribution point scope matches @p x.
+ *
+ * Callers compare scores across candidates and keep the highest. A CRL
+ * scoring CRL_SCORE_VALID covers all criteria.
+ *
+ * @param[in]     ctx         Verification context. Supplies the
+ *                            verification flags and validation time.
+ * @param[out]    pissuer     On success, set to the certificate that issued
+ *                            @p crl, as located by crl_akid_check().
+ * @param[in,out] preasons    Reason codes already covered by previously
+ *                            selected CRLs. On a non-zero return, updated
+ *                            with the reasons this CRL newly covers.
+ * @param[in]     crl         Candidate CRL to score.
+ * @param[in]     x           Certificate whose revocation status is being
+ *                            checked.
+ * @param[in, out]    crldp_names Receives the CRL distribution point names
+ *                            matched for @p x, for use when checking
+ *                            indirect CRL entries.  It is passed in as a pointer
+ *                            to a pointer, so multiple calls to this function
+ *                            can reuse the constructed stack of crldp names for
+ *                            multiple CRL's without having to rebuild it multiple
+ *                            times.
+ * @param[out]    vfy_cb_err  Receives an X509_V_ERR_* code to report through
+ *                            the verify callback when scoring fails for a
+ *                            reportable reason.
+ *
+ * @return A bitmask of CRL_SCORE_* flags, or 0 if @p crl cannot be used.
+ *         @p *preasons is modified only on a non-zero return.
  */
 static int get_crl_score(X509_STORE_CTX *ctx, X509 **pissuer,
-    unsigned int *preasons, X509_CRL *crl, X509 *x)
+    unsigned int *preasons, X509_CRL *crl, X509 *x, STACK_OF(X509_NAME) **crldp_names,
+    int *vfy_cb_err)
 {
     int crl_score = 0;
     unsigned int tmp_reasons = *preasons, crl_reasons;
 
     /* First see if we can reject CRL straight away */
 
+    /* A CRL that failed to decode fully cannot be processed */
+    if ((crl->flags & EXFLAG_INVALID) != 0)
+        return 0;
     /* Invalid IDP cannot be processed */
     if ((crl->idp_flags & IDP_INVALID) != 0)
         return 0;
@@ -1734,7 +1881,7 @@ static int get_crl_score(X509_STORE_CTX *ctx, X509 **pissuer,
         return 0;
 
     /* Check cert for matching CRL distribution points */
-    if (crl_crldp_check(x, crl, crl_score, &crl_reasons)) {
+    if (crl_crldp_check(x, crl, crl_score, &crl_reasons, crldp_names, vfy_cb_err)) {
         /* If no new reasons reject */
         if ((crl_reasons & ~tmp_reasons) == 0)
             return 0;
@@ -1858,16 +2005,59 @@ static int check_crl_chain(X509_STORE_CTX *ctx,
     return X509_cmp(cert_ta, crl_ta) == 0;
 }
 
+/*
+ * Return the full name of the certificate CRL distribution point dp, whose
+ * distpoint is a nameRelativeToCRLIssuer fragment: the CRL issuer name with
+ * the fragment appended.  The CRL issuer is the directoryName in
+ * dp->CRLissuer if there is one, else the issuer of the certificate.
+ *
+ * The result is a fresh X509_NAME owned by the caller.  It is deliberately
+ * not stored in dp->distpoint->dpname: once its extension cache has been
+ * published a certificate is shared between threads without locking, and
+ * computing the name here rather than when the certificate is parsed keeps
+ * a certificate with many relative distribution points from costing a copy
+ * of the issuer name per entry on every parse.  Returns NULL on error.
+ */
+static X509_NAME *crldp_full_name(const X509 *x, const DIST_POINT *dp)
+{
+    const X509_NAME *iname = NULL;
+    int i;
+
+    /*
+     * Note that the below way of determining iname is not really compliant
+     * with https://tools.ietf.org/html/rfc5280#section-4.2.1.13
+     * According to it, sk_GENERAL_NAME_num(dp->CRLissuer) MUST be <= 1
+     * and any CRLissuer could be of type different to GEN_DIRNAME.
+     */
+    for (i = 0; i < sk_GENERAL_NAME_num(dp->CRLissuer); i++) {
+        GENERAL_NAME *gen = sk_GENERAL_NAME_value(dp->CRLissuer, i);
+
+        if (gen->type == GEN_DIRNAME) {
+            iname = gen->d.directoryName;
+            break;
+        }
+    }
+    if (iname == NULL)
+        iname = X509_get_issuer_name(x);
+    return ossl_dist_point_name_full(dp->distpoint, iname);
+}
+
 /*-
  * Check for match between two dist point names: three separate cases.
  * 1. Both are relative names and compare X509_NAME types.
  * 2. One full, one relative. Compare X509_NAME to GENERAL_NAMES.
  * 3. Both are full names and compare two GENERAL_NAMES.
  * 4. One is NULL: automatic match.
+ *
+ * a is the certificate's distribution point name and b the CRL's issuing
+ * distribution point name.  When a is a relative name, aname is its full
+ * name as built by crldp_full_name(); a->dpname itself is not consulted.
+ * For b the full name is the cached b->dpname set when the CRL was parsed.
  */
-static int idp_check_dp(DIST_POINT_NAME *a, DIST_POINT_NAME *b)
+static int idp_check_dp(DIST_POINT_NAME *a, const X509_NAME *aname,
+    DIST_POINT_NAME *b)
 {
-    X509_NAME *nm = NULL;
+    const X509_NAME *nm = NULL;
     GENERAL_NAMES *gens = NULL;
     GENERAL_NAME *gena, *genb;
     int i, j;
@@ -1875,16 +2065,16 @@ static int idp_check_dp(DIST_POINT_NAME *a, DIST_POINT_NAME *b)
     if (a == NULL || b == NULL)
         return 1;
     if (a->type == 1) {
-        if (a->dpname == NULL)
+        if (aname == NULL)
             return 0;
         /* Case 1: two X509_NAME */
         if (b->type == 1) {
             if (b->dpname == NULL)
                 return 0;
-            return X509_NAME_cmp(a->dpname, b->dpname) == 0;
+            return X509_NAME_cmp(aname, b->dpname) == 0;
         }
         /* Case 2: set name and GENERAL_NAMES appropriately */
-        nm = a->dpname;
+        nm = aname;
         gens = b->name.fullname;
     } else if (b->type == 1) {
         if (b->dpname == NULL)
@@ -1949,6 +2139,7 @@ static int crldp_check_crlissuer(DIST_POINT *dp, X509_CRL *crl, int crl_score)
  */
 static int idp_check_issuer(DIST_POINT_NAME *idpname, X509 *x)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     DIST_POINT_NAME dpname;
     GENERAL_NAMES *gens;
     GENERAL_NAME *gen = NULL;
@@ -1959,9 +2150,9 @@ static int idp_check_issuer(DIST_POINT_NAME *idpname, X509 *x)
      * An undecodable issuerAltName extension is treated as an absent one;
      * any decoding errors are not left in the error queue.
      */
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     gens = X509_get_ext_d2i(x, NID_issuer_alt_name, NULL, NULL);
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
     if (gens == NULL && (gens = sk_GENERAL_NAME_new_null()) == NULL)
         return 0;
     if ((gen = GENERAL_NAME_new()) == NULL
@@ -1976,7 +2167,7 @@ static int idp_check_issuer(DIST_POINT_NAME *idpname, X509 *x)
     dpname.type = 0; /* fullName */
     dpname.name.fullname = gens;
     dpname.dpname = NULL;
-    ret = idp_check_dp(&dpname, idpname);
+    ret = idp_check_dp(&dpname, NULL, idpname);
 
 end:
     GENERAL_NAME_free(gen);
@@ -1987,7 +2178,8 @@ end:
 
 /* Check CRLDP and IDP */
 static int crl_crldp_check(X509 *x, X509_CRL *crl, int crl_score,
-    unsigned int *preasons)
+    unsigned int *preasons, STACK_OF(X509_NAME) **crldp_names,
+    int *vfy_cb_err)
 {
     int i;
 
@@ -2003,13 +2195,30 @@ static int crl_crldp_check(X509 *x, X509_CRL *crl, int crl_score,
     *preasons = crl->idp_reasons;
     for (i = 0; i < sk_DIST_POINT_num(x->crldp); i++) {
         DIST_POINT *dp = sk_DIST_POINT_value(x->crldp, i);
+        X509_NAME *dpname;
+        int match;
 
-        if (crldp_check_crlissuer(dp, crl, crl_score)) {
-            if (crl->idp == NULL
-                || idp_check_dp(dp->distpoint, crl->idp->distpoint)) {
-                *preasons &= dp->dp_reasons;
-                return 1;
+        if (!crldp_check_crlissuer(dp, crl, crl_score))
+            continue;
+        if (crl->idp == NULL) {
+            match = 1;
+        } else {
+            if (dp->distpoint != NULL && dp->distpoint->type == 1) {
+                if (*crldp_names == NULL) {
+                    *crldp_names = get_crldp_full_names(x);
+                    if (*crldp_names == NULL) {
+                        *vfy_cb_err = X509_V_ERR_UNSPECIFIED;
+                        return 0;
+                    }
+                }
             }
+
+            dpname = sk_X509_NAME_value(*crldp_names, i);
+            match = idp_check_dp(dp->distpoint, dpname, crl->idp->distpoint);
+        }
+        if (match) {
+            *preasons &= dp->dp_reasons;
+            return 1;
         }
     }
     /*
@@ -2029,20 +2238,24 @@ static int crl_crldp_check(X509 *x, X509_CRL *crl, int crl_score,
  * to find a delta CRL too
  */
 static int get_crl_delta(X509_STORE_CTX *ctx,
-    X509_CRL **pcrl, X509_CRL **pdcrl, X509 *x)
+    X509_CRL **pcrl, X509_CRL **pdcrl, X509 *x,
+    int *vfy_cb_err)
 {
     int ok;
     X509 *issuer = NULL;
     int crl_score = 0;
     unsigned int reasons;
     X509_CRL *crl = NULL, *dcrl = NULL;
-    STACK_OF(X509_CRL) *skcrl;
+    STACK_OF(X509_CRL) *skcrl = NULL;
     const X509_NAME *nm = X509_get_issuer_name(x);
+    STACK_OF(X509_NAME) *crldp_names = NULL;
 
     reasons = ctx->current_reasons;
     ok = get_crl_sk(ctx, &crl, &dcrl,
-        &issuer, &crl_score, &reasons, ctx->crls);
+        &issuer, &crl_score, &reasons, ctx->crls, &crldp_names, vfy_cb_err);
     if (ok)
+        goto done;
+    if (*vfy_cb_err != X509_V_OK)
         goto done;
 
     /* Lookup CRLs from store */
@@ -2052,11 +2265,16 @@ static int get_crl_delta(X509_STORE_CTX *ctx,
     if (skcrl == NULL && crl != NULL)
         goto done;
 
-    get_crl_sk(ctx, &crl, &dcrl, &issuer, &crl_score, &reasons, skcrl);
-
-    sk_X509_CRL_pop_free(skcrl, X509_CRL_free);
+    ok = get_crl_sk(ctx, &crl, &dcrl, &issuer, &crl_score, &reasons, skcrl, &crldp_names, vfy_cb_err);
 
 done:
+    sk_X509_CRL_pop_free(skcrl, X509_CRL_free);
+    sk_X509_NAME_pop_free(crldp_names, X509_NAME_free);
+    if (*vfy_cb_err != X509_V_OK) {
+        X509_CRL_free(crl);
+        X509_CRL_free(dcrl);
+        crl = dcrl = NULL;
+    }
     /* If we got any kind of CRL use it and return success */
     if (crl != NULL) {
         ctx->current_issuer = issuer;
@@ -2132,7 +2350,8 @@ static int check_crl(X509_STORE_CTX *ctx, X509_CRL *crl)
         if (rv != X509_V_OK && !verify_cb_crl(ctx, rv))
             return 0;
         /* Verify CRL signature */
-        if (X509_CRL_verify(crl, ikey) <= 0 && !verify_cb_crl(ctx, X509_V_ERR_CRL_SIGNATURE_FAILURE))
+        if (ossl_x509_crl_verify_ex(crl, ikey, ctx->libctx, ctx->propq) <= 0
+            && !verify_cb_crl(ctx, X509_V_ERR_CRL_SIGNATURE_FAILURE))
             return 0;
     }
     return 1;
@@ -2452,7 +2671,9 @@ static int internal_verify(X509_STORE_CTX *ctx)
                 CB_FAIL_IF(1, ctx, xi, issuer_depth,
                     X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY);
             } else {
-                CB_FAIL_IF(X509_verify(xs, pkey) <= 0,
+                CB_FAIL_IF(ossl_x509_verify_ex(xs, pkey, ctx->libctx,
+                               ctx->propq)
+                        <= 0,
                     ctx, xs, n, X509_V_ERR_CERT_SIGNATURE_FAILURE);
             }
         }
@@ -3511,18 +3732,33 @@ static int check_dane_issuer(X509_STORE_CTX *ctx, int depth)
     return X509_TRUST_UNTRUSTED;
 }
 
+/*
+ * As a last resort, check whether the last untrusted certificate is signed by
+ * an explicit DANE-TA(2) SPKI(1) Full(0) public key in the TLSA RRset.
+ */
 static int check_dane_pkeys(X509_STORE_CTX *ctx)
 {
     SSL_DANE *dane = ctx->dane;
     danetls_record *t;
-    int num = ctx->num_untrusted;
-    X509 *cert = sk_X509_value(ctx->chain, num - 1);
+    X509 *cert;
     int recnum = sk_danetls_record_num(dane->trecs);
-    int i;
+    int ix, i;
+
+    /*
+     * When a self-signed leaf was replaced by its trust store copy,
+     * num_untrusted is 0 and the leaf itself is checked against the keys.
+     */
+    ix = ctx->num_untrusted > 0 ? ctx->num_untrusted - 1 : 0;
+    cert = sk_X509_value(ctx->chain, ix);
+    if (!ossl_assert(cert != NULL))
+        return X509_TRUST_UNTRUSTED;
 
     for (i = 0; i < recnum; ++i) {
         t = sk_danetls_record_value(dane->trecs, i);
-        if (t->usage != DANETLS_USAGE_DANE_TA || t->selector != DANETLS_SELECTOR_SPKI || t->mtype != DANETLS_MATCHING_FULL || X509_verify(cert, t->spki) <= 0)
+        if (t->usage != DANETLS_USAGE_DANE_TA
+            || t->selector != DANETLS_SELECTOR_SPKI
+            || t->mtype != DANETLS_MATCHING_FULL
+            || ossl_x509_verify_ex(cert, t->spki, ctx->libctx, ctx->propq) <= 0)
             continue;
 
         /* Clear any PKIX-?? matches that failed to extend to a full chain */
@@ -3531,12 +3767,11 @@ static int check_dane_pkeys(X509_STORE_CTX *ctx)
 
         /* Record match via a bare TA public key */
         ctx->bare_ta_signed = 1;
-        dane->mdpth = num - 1;
+        dane->mdpth = ix;
         dane->mtlsa = t;
 
         /* Prune any excess chain certificates */
-        num = sk_X509_num(ctx->chain);
-        for (; num > ctx->num_untrusted; --num)
+        for (i = sk_X509_num(ctx->chain) - 1; i > ix; --i)
             X509_free(sk_X509_pop(ctx->chain));
 
         return X509_TRUST_TRUSTED;
@@ -4179,7 +4414,7 @@ static int check_curve(X509 *cert)
         return 1;
 
     ret = EVP_PKEY_get_int_param(pkey,
-        OSSL_PKEY_PARAM_EC_DECODED_FROM_EXPLICIT_PARAMS,
+        OSSL_PKEY_PARAM_ec_decoded_from_explicit_params,
         &val);
     return ret == 1 ? !val : -1;
 }
@@ -4201,7 +4436,8 @@ static int check_sig_level(X509_STORE_CTX *ctx, X509 *cert)
     if (level > NUM_AUTH_LEVELS)
         level = NUM_AUTH_LEVELS;
 
-    if (!X509_get_signature_info(cert, NULL, NULL, &secbits, NULL))
+    if (!ossl_x509_get_signature_info_ex(cert, NULL, NULL, &secbits, NULL,
+            ctx->libctx, ctx->propq))
         return 0;
 
     return secbits >= minbits_table[level - 1];

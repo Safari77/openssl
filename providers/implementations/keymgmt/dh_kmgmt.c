@@ -28,6 +28,7 @@
 #include "internal/fips.h"
 #include "internal/sizes.h"
 #include "internal/cryptlib.h"
+#include "providers/implementations/keymgmt/keymgmtcommon.inc"
 
 static OSSL_FUNC_keymgmt_new_fn dh_newdata;
 static OSSL_FUNC_keymgmt_new_ex_fn dh_newdata_ex;
@@ -735,8 +736,8 @@ static int dh_gencb(int p, int n, BN_GENCB *cb)
     struct dh_gen_ctx *gctx = BN_GENCB_get_arg(cb);
     OSSL_PARAM params[] = { OSSL_PARAM_END, OSSL_PARAM_END, OSSL_PARAM_END };
 
-    params[0] = OSSL_PARAM_construct_int(OSSL_GEN_PARAM_POTENTIAL, &p);
-    params[1] = OSSL_PARAM_construct_int(OSSL_GEN_PARAM_ITERATION, &n);
+    params[0] = OSSL_PARAM_construct_int(OSSL_GEN_PARAM_potential, &p);
+    params[1] = OSSL_PARAM_construct_int(OSSL_GEN_PARAM_iteration, &n);
 
     return gctx->cb(params, gctx->cbarg);
 }
@@ -805,8 +806,10 @@ static void *dh_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
         } else if (gctx->hindex != 0) {
             ossl_ffc_params_set_h(ffc, gctx->hindex);
         }
-        if (gctx->mdname != NULL)
-            ossl_ffc_set_digest(ffc, gctx->mdname, gctx->mdprops);
+        if (gctx->mdname != NULL) {
+            if (!ossl_ffc_set_digest(ffc, gctx->mdname, gctx->mdprops))
+                goto end;
+        }
         gctx->cb = osslcb;
         gctx->cbarg = cbarg;
         gencb = BN_GENCB_new();
@@ -919,7 +922,7 @@ const OSSL_DISPATCH ossl_dh_keymgmt_functions[] = {
     { OSSL_FUNC_KEYMGMT_EXPORT, (void (*)(void))dh_export },
     { OSSL_FUNC_KEYMGMT_EXPORT_TYPES, (void (*)(void))dh_export_types },
     { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))dh_dup },
-    OSSL_DISPATCH_END
+    OSSL_KEYMGMT_FIPS_APPROVED_GEN_DISPATCH_END
 };
 
 /* For any DH key, we use the "DH" algorithms regardless of sub-type. */
@@ -954,5 +957,5 @@ const OSSL_DISPATCH ossl_dhx_keymgmt_functions[] = {
     { OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME,
         (void (*)(void))dhx_query_operation_name },
     { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))dh_dup },
-    OSSL_DISPATCH_END
+    OSSL_KEYMGMT_FIPS_APPROVED_GEN_DISPATCH_END
 };

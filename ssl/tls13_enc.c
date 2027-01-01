@@ -74,22 +74,22 @@ static int hkdf_expand(OSSL_LIB_CTX *libctx, const char *propq,
     }
     hashlen = (size_t)ret;
 
-    *p++ = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &mode);
-    *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,
+    *p++ = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_mode, &mode);
+    *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_digest,
         (char *)mdname, 0);
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,
+    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_key,
         (unsigned char *)secret, hashlen);
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PREFIX,
+    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_prefix,
         (unsigned char *)label_prefix,
         label_prefix_len);
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_LABEL,
+    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_label,
         (unsigned char *)label, labellen);
     if (data != NULL)
-        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_DATA,
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_data,
             (unsigned char *)data,
             datalen);
     if (propq != NULL)
-        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_PROPERTIES,
+        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_properties,
             (char *)propq, 0);
 
     *p++ = OSSL_PARAM_construct_end();
@@ -239,26 +239,26 @@ int tls13_generate_secret(SSL_CONNECTION *s, const EVP_MD *md,
     }
     mdlen = (size_t)mdleni;
 
-    *p++ = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &mode);
-    *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,
+    *p++ = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_mode, &mode);
+    *p++ = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_digest,
         (char *)mdname, 0);
     if (insecret != NULL)
-        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_key,
             (unsigned char *)insecret,
             insecretlen);
     if (prevsecret != NULL)
-        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_salt,
             (unsigned char *)prevsecret, mdlen);
     if (isdtls)
-        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PREFIX,
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_prefix,
             (unsigned char *)label_prefix_dtls13,
             sizeof(label_prefix_dtls13) - 1);
     else
-        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PREFIX,
+        *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_prefix,
             (unsigned char *)label_prefix_tls13,
             sizeof(label_prefix_tls13) - 1);
 
-    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_LABEL,
+    *p++ = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_label,
         (unsigned char *)derived_secret_label,
         sizeof(derived_secret_label) - 1);
     *p++ = OSSL_PARAM_construct_end();
@@ -332,7 +332,7 @@ size_t tls13_final_finish_mac(SSL_CONNECTION *s, const char *str, size_t slen,
 
     /* Safe to cast away const here since we're not "getting" any data */
     if (sctx->propq != NULL)
-        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_ALG_PARAM_PROPERTIES,
+        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_ALG_PARAM_properties,
             (char *)sctx->propq,
             0);
     *p = OSSL_PARAM_construct_end();
@@ -583,6 +583,19 @@ int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
             labellen = sizeof(client_early_traffic) - 1;
             log_label = CLIENT_EARLY_LABEL;
 
+            /*
+             * Client: never install early-write keys from an underived (zero)
+             * s->early_secret. It is set only when the first-offered PSK's
+             * binder derived it this ClientHello flight (see
+             * s->ext.early_secret_derived). If it is not set, the PSK offer and
+             * the early_data decision diverged; fail closed rather than protect
+             * 0-RTT under a secret a passive observer could reconstruct.
+             */
+            if ((which & SSL3_CC_CLIENT) != 0 && !s->ext.early_secret_derived) {
+                SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                goto err;
+            }
+
 #ifndef OPENSSL_NO_ECH
             /* if ECH worked then use the innerch and not the h/s buffer here */
             if (((which & SSL3_CC_SERVER) && s->ext.ech.success == 1)
@@ -605,8 +618,8 @@ int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
             }
 
             /*
-             * 0-RTT keys off the frozen slot-0 PSK (candidate_at(0)), which
-             * may be the external psksession rather than s->session.
+             * 0-RTT keys off the recorded first-offered PSK, which may be the
+             * external psksession rather than s->session.
              */
             if (s->early_data_state == SSL_EARLY_DATA_CONNECTING
                 && s->ext.early_data_session != NULL) {
@@ -697,6 +710,7 @@ int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
                 /* SSLfatal() already called */
                 goto err;
             }
+            s->ext.early_exporter_ready = 1;
         } else if (which & SSL3_CC_HANDSHAKE) {
             insecret = s->handshake_secret;
             finsecret = s->client_finished_secret;
@@ -867,7 +881,14 @@ int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
         if (direction == OSSL_RECORD_DIRECTION_READ)
             dtls1_clear_received_buffer(s);
 
-        dtls1_clear_sent_buffer(s, 1);
+        /*
+         * The client's early data belongs to the same flight as its
+         * ClientHello, which has not been answered yet. Keep it buffered so
+         * that it can still be retransmitted.
+         */
+        if (!(direction == OSSL_RECORD_DIRECTION_WRITE
+                && (which & SSL3_CC_EARLY) != 0))
+            dtls1_clear_sent_buffer(s, 1);
     }
 
     if (!ssl_set_new_record_layer(s, s->version, direction, level, secret,
@@ -1046,6 +1067,8 @@ int tls13_export_keying_material_early(SSL_CONNECTION *s,
         sslcipher = SSL_SESSION_get0_cipher(s->ext.early_data_session);
     else
         sslcipher = SSL_SESSION_get0_cipher(s->session);
+    if (sslcipher == NULL)
+        goto err;
 
     md = ssl_md(SSL_CONNECTION_GET_CTX(s), sslcipher->algorithm2);
 

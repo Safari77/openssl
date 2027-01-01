@@ -88,10 +88,18 @@ void ossl_ml_dsa_poly_ntt_inverse(POLY *s);
 void ossl_ml_dsa_poly_ntt_mult(const POLY *lhs, const POLY *rhs, POLY *out);
 
 /* Optimization for s390x */
-/* z13 supports VX, z14 supports VXE; z14 means __ARCH__ == 12 */
-#if defined(OPENSSL_ML_DSA_S390X) && defined(__s390x__) && (__ARCH__ >= 12) && defined(__VX__)
+/*
+ * The forward declarations below must be visible in every TU that includes
+ * this header while compiling for s390x with the VX object enabled —
+ * specifically in ml_dsa_ntt.c (the dispatcher) and in ml_dsa_ntt_vec128.c
+ * (the implementation).  OPENSSL_ML_DSA_S390X is injected by the build
+ * system for all asm-enabled s390x targets; it is sufficient on its own —
+ * no additional __s390x__ predefined-macro check is needed because the
+ * define is never emitted for non-s390x targets.
+ */
+#if defined(OPENSSL_ML_DSA_S390X)
 #include "arch/s390x_arch.h"
-#define VX_COMPILER_SUPPORT_VEC128
+void ossl_ml_dsa_poly_ntt_scalar(POLY *p);
 void ossl_ml_dsa_poly_ntt_vec128(POLY *p);
 void ossl_ml_dsa_poly_ntt_inverse_vec128(POLY *p);
 void ossl_poly_ntt_mult_scalar_vec128(const POLY *lhs, const POLY *rhs, POLY *out);
@@ -132,7 +140,7 @@ int ossl_ml_dsa_poly_decode_expand_mask(POLY *out,
  *
  * @returns the difference in the range 0..q-1
  */
-static ossl_inline ossl_unused __owur uint32_t reduce_once(uint32_t x)
+static ossl_inline __owur uint32_t reduce_once(uint32_t x)
 {
     const uint32_t subtracted = x - ML_DSA_Q;
     uint32_t mask = constish_time_true(subtracted >> 31);
@@ -151,7 +159,7 @@ static ossl_inline ossl_unused __owur uint32_t reduce_once(uint32_t x)
  * @param b The subtracthend assumed to be in the range 0..q-1.
  * @returns The value (q + a - b) mod q
  */
-static ossl_inline ossl_unused uint32_t mod_sub(uint32_t a, uint32_t b)
+static ossl_inline uint32_t mod_sub(uint32_t a, uint32_t b)
 {
     return reduce_once(ML_DSA_Q + a - b);
 }
@@ -160,7 +168,7 @@ static ossl_inline ossl_unused uint32_t mod_sub(uint32_t a, uint32_t b)
  * @brief Returns the absolute value in constant time.
  * i.e.  return is_negative(x) ? -x : x;
  */
-static ossl_inline ossl_unused uint32_t abs_signed(uint32_t x)
+static ossl_inline uint32_t abs_signed(uint32_t x)
 {
     uint32_t mask = 0u - (x >> 31);
 
@@ -171,7 +179,7 @@ static ossl_inline ossl_unused uint32_t abs_signed(uint32_t x)
  * @brief Returns the absolute value modulo q in constant time
  * i.e return x <= (q-1)/2 ? x : q - x;
  */
-static ossl_inline ossl_unused uint32_t abs_mod_prime(uint32_t x)
+static ossl_inline uint32_t abs_mod_prime(uint32_t x)
 {
     uint32_t mask = x - ML_DSA_Q_MINUS1_DIV2;
 
@@ -183,7 +191,7 @@ static ossl_inline ossl_unused uint32_t abs_mod_prime(uint32_t x)
  * @brief Returns the maximum of two values in constant time.
  * i.e return x < y ? y : x;
  */
-static ossl_inline ossl_unused uint32_t maximum(uint32_t x, uint32_t y)
+static ossl_inline uint32_t maximum(uint32_t x, uint32_t y)
 {
     uint32_t mask = x - y;
     mask = 0u - (mask >> 31);

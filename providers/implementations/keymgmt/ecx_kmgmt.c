@@ -26,6 +26,7 @@
 #include "prov/provider_ctx.h"
 #include "prov/ecx.h"
 #include "prov/securitycheck.h"
+#include "providers/implementations/keymgmt/keymgmtcommon.inc"
 #ifdef S390X_EC_ASM
 #include "arch/s390x_arch.h"
 #include <openssl/sha.h> /* For SHA512_DIGEST_LENGTH */
@@ -102,6 +103,21 @@ static ossl_inline int ecx_key_type_is_ed(ECX_KEY_TYPE type)
 {
     return type == ECX_KEY_TYPE_ED25519 || type == ECX_KEY_TYPE_ED448;
 }
+
+#ifdef FIPS_MODULE
+static int ecx_gen_get_params(void *genctx, OSSL_PARAM params[])
+{
+    struct ecx_gen_ctx *gctx = genctx;
+    struct keymgmt_fips_gen_get_params_st p;
+
+    if (gctx == NULL || !keymgmt_fips_gen_get_params_decoder(params, &p))
+        return 0;
+    if (p.ind != NULL
+        && !OSSL_PARAM_set_int(p.ind, ecx_key_type_is_ed(gctx->type)))
+        return 0;
+    return 1;
+}
+#endif
 
 static void *x25519_new_key(void *provctx)
 {
@@ -249,14 +265,14 @@ static int key_to_params(ECX_KEY *key, OSSL_PARAM_BLD *tmpl,
         return 0;
 
     if (!ossl_param_build_set_octet_string(tmpl, pub,
-            OSSL_PKEY_PARAM_PUB_KEY,
+            OSSL_PKEY_PARAM_pub_key,
             key->pubkey, key->keylen))
         return 0;
 
     if (include_private
         && key->privkey != NULL
         && !ossl_param_build_set_octet_string(tmpl, priv,
-            OSSL_PKEY_PARAM_PRIV_KEY,
+            OSSL_PKEY_PARAM_priv_key,
             key->privkey, key->keylen))
         return 0;
 
@@ -433,7 +449,7 @@ static int ecx_set_params(void *key, const OSSL_PARAM params[])
             || !OSSL_PARAM_get_octet_string(p.pub, &buf, sizeof(ecxkey->pubkey),
                 NULL))
             return 0;
-        OPENSSL_clear_free(ecxkey->privkey, ecxkey->keylen);
+        OPENSSL_secure_clear_free(ecxkey->privkey, ecxkey->keylen);
         ecxkey->privkey = NULL;
         ecxkey->haspubkey = 1;
     }
@@ -1020,7 +1036,7 @@ static void ecx_free_key(void *keydata)
         { OSSL_FUNC_KEYMGMT_GEN_CLEANUP, (void (*)(void))ecx_gen_cleanup },           \
         { OSSL_FUNC_KEYMGMT_LOAD, (void (*)(void))ecx_load },                         \
         { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))ecx_dup },                           \
-        OSSL_DISPATCH_END                                                             \
+        OSSL_KEYMGMT_FIPS_GEN_DISPATCH_END(ecx_gen_get_params)                        \
     };
 
 MAKE_KEYMGMT_FUNCTIONS(x25519)

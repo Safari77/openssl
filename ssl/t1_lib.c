@@ -28,6 +28,7 @@
 #include "ssl_local.h"
 #include "quic/quic_local.h"
 #include <openssl/ct.h>
+#include "ssl/t1_lib.inc"
 
 #define MAX_SIGALGS 128
 
@@ -219,6 +220,14 @@ static const uint16_t suiteb_curves[] = {
     OSSL_TLS_GROUP_ID_secp384r1,
 };
 
+/*
+ * Group tuples matching the Suite B group lists returned by
+ * tls1_get_supported_groups(): a single tuple holding both P-256 and P-384,
+ * or a single tuple holding just one of them.
+ */
+static const size_t suiteb_tuples_both[] = { OSSL_NELEM(suiteb_curves) };
+static const size_t suiteb_tuples_one[] = { 1 };
+
 /* Group list string of the built-in pseudo group DEFAULT_SUITE_B */
 #define SUITE_B_GROUP_NAME "DEFAULT_SUITE_B"
 #define SUITE_B_GROUP_LIST "?secp256r1:?secp384r1",
@@ -232,7 +241,9 @@ struct provider_ctx_data_st {
 static OSSL_CALLBACK add_provider_groups;
 static int add_provider_groups(const OSSL_PARAM params[], void *data)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     struct provider_ctx_data_st *pgd = data;
+    struct tls_group_params_st prms;
     SSL_CTX *ctx = pgd->ctx;
     const OSSL_PARAM *p;
     TLS_GROUP_INFO *ginf = NULL;
@@ -240,6 +251,9 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
     unsigned int gid;
     unsigned int is_kem = 0;
     int ret = 0;
+
+    if (!tls_group_params_decoder(params, &prms))
+        return 0;
 
     if (ctx->group_list_max_len == ctx->group_list_len) {
         TLS_GROUP_INFO *tmp = NULL;
@@ -263,7 +277,7 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
 
     ginf = &ctx->group_list[ctx->group_list_len];
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_NAME);
+    p = prms.name;
     if (p == NULL || p->data_type != OSSL_PARAM_UTF8_STRING) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -272,7 +286,7 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
     if (ginf->tlsname == NULL)
         goto err;
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_NAME_INTERNAL);
+    p = prms.internal;
     if (p == NULL || p->data_type != OSSL_PARAM_UTF8_STRING) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -281,14 +295,14 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
     if (ginf->realname == NULL)
         goto err;
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_ID);
+    p = prms.id;
     if (p == NULL || !OSSL_PARAM_get_uint(p, &gid) || gid > UINT16_MAX) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
     ginf->group_id = (uint16_t)gid;
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_ALG);
+    p = prms.alg;
     if (p == NULL || p->data_type != OSSL_PARAM_UTF8_STRING) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -297,38 +311,38 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
     if (ginf->algorithm == NULL)
         goto err;
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_SECURITY_BITS);
+    p = prms.secbits;
     if (p == NULL || !OSSL_PARAM_get_uint(p, &ginf->secbits)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_IS_KEM);
+    p = prms.is_kem;
     if (p != NULL && (!OSSL_PARAM_get_uint(p, &is_kem) || is_kem > 1)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
     ginf->is_kem = 1 & is_kem;
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_MIN_TLS);
+    p = prms.min_tls;
     if (p == NULL || !OSSL_PARAM_get_int(p, &ginf->mintls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_MAX_TLS);
+    p = prms.max_tls;
     if (p == NULL || !OSSL_PARAM_get_int(p, &ginf->maxtls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_MIN_DTLS);
+    p = prms.min_dtls;
     if (p == NULL || !OSSL_PARAM_get_int(p, &ginf->mindtls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_GROUP_MAX_DTLS);
+    p = prms.max_dtls;
     if (p == NULL || !OSSL_PARAM_get_int(p, &ginf->maxdtls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -349,7 +363,7 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
      * it.
      */
     ret = 1;
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     keymgmt = EVP_KEYMGMT_fetch(ctx->libctx, ginf->algorithm, ctx->propq);
     if (keymgmt != NULL) {
         /* We have successfully fetched the algorithm, we can use the group. */
@@ -357,7 +371,7 @@ static int add_provider_groups(const OSSL_PARAM params[], void *data)
         ginf = NULL;
         EVP_KEYMGMT_free(keymgmt);
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 err:
     if (ginf != NULL) {
         OPENSSL_free(ginf->tlsname);
@@ -399,7 +413,9 @@ static const char *inferred_keytype(const TLS_SIGALG_INFO *sinf)
 static OSSL_CALLBACK add_provider_sigalgs;
 static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     struct provider_ctx_data_st *pgd = data;
+    struct tls_sigalg_params_st prms;
     SSL_CTX *ctx = pgd->ctx;
     OSSL_PROVIDER *provider = pgd->provider;
     const OSSL_PARAM *p;
@@ -408,6 +424,9 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
     const char *keytype;
     unsigned int code_point = 0;
     int ret = 0;
+
+    if (!tls_sigalg_params_decoder(params, &prms))
+        return 0;
 
     if (ctx->sigalg_list_max_len == ctx->sigalg_list_len) {
         TLS_SIGALG_INFO *tmp = NULL;
@@ -431,7 +450,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
     sinf = &ctx->sigalg_list[ctx->sigalg_list_len];
 
     /* First, mandatory parameters */
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_NAME);
+    p = prms.name;
     if (p == NULL || p->data_type != OSSL_PARAM_UTF8_STRING) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -441,7 +460,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
     if (sinf->sigalg_name == NULL)
         goto err;
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_IANA_NAME);
+    p = prms.iana_name;
     if (p == NULL || p->data_type != OSSL_PARAM_UTF8_STRING) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -451,8 +470,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
     if (sinf->name == NULL)
         goto err;
 
-    p = OSSL_PARAM_locate_const(params,
-        OSSL_CAPABILITY_TLS_SIGALG_CODE_POINT);
+    p = prms.code_point;
     if (p == NULL
         || !OSSL_PARAM_get_uint(p, &code_point)
         || code_point > UINT16_MAX) {
@@ -461,15 +479,14 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
     }
     sinf->code_point = (uint16_t)code_point;
 
-    p = OSSL_PARAM_locate_const(params,
-        OSSL_CAPABILITY_TLS_SIGALG_SECURITY_BITS);
+    p = prms.secbits;
     if (p == NULL || !OSSL_PARAM_get_uint(p, &sinf->secbits)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
 
     /* Now, optional parameters */
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_OID);
+    p = prms.oid;
     if (p == NULL) {
         sinf->sigalg_oid = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -481,7 +498,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
             goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_SIG_NAME);
+    p = prms.sig_name;
     if (p == NULL) {
         sinf->sig_name = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -493,7 +510,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
             goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_SIG_OID);
+    p = prms.sig_oid;
     if (p == NULL) {
         sinf->sig_oid = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -505,7 +522,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
             goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_HASH_NAME);
+    p = prms.hash_name;
     if (p == NULL) {
         sinf->hash_name = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -517,7 +534,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
             goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_HASH_OID);
+    p = prms.hash_oid;
     if (p == NULL) {
         sinf->hash_oid = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -529,7 +546,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
             goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_KEYTYPE);
+    p = prms.keytype;
     if (p == NULL) {
         sinf->keytype = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -541,7 +558,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
             goto err;
     }
 
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_KEYTYPE_OID);
+    p = prms.keytype_oid;
     if (p == NULL) {
         sinf->keytype_oid = NULL;
     } else if (p->data_type != OSSL_PARAM_UTF8_STRING) {
@@ -555,12 +572,12 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
 
     /* Optional, not documented prior to 3.5 */
     sinf->mindtls = sinf->maxdtls = -1;
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_MIN_DTLS);
+    p = prms.min_dtls;
     if (p != NULL && !OSSL_PARAM_get_int(p, &sinf->mindtls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_MAX_DTLS);
+    p = prms.max_dtls;
     if (p != NULL && !OSSL_PARAM_get_int(p, &sinf->maxdtls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -572,12 +589,12 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
     }
 
     /* The remaining parameters below are mandatory again */
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_MIN_TLS);
+    p = prms.min_tls;
     if (p == NULL || !OSSL_PARAM_get_int(p, &sinf->mintls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
     }
-    p = OSSL_PARAM_locate_const(params, OSSL_CAPABILITY_TLS_SIGALG_MAX_TLS);
+    p = prms.max_tls;
     if (p == NULL || !OSSL_PARAM_get_int(p, &sinf->maxtls)) {
         ERR_raise(ERR_LIB_SSL, ERR_R_PASSED_INVALID_ARGUMENT);
         goto err;
@@ -611,7 +628,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
      * use it.
      */
     ret = 1;
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     keytype = inferred_keytype(sinf);
     keymgmt = EVP_KEYMGMT_fetch(ctx->libctx, keytype, ctx->propq);
     if (keymgmt != NULL) {
@@ -657,7 +674,7 @@ static int add_provider_sigalgs(const OSSL_PARAM params[], void *data)
         }
         EVP_KEYMGMT_free(keymgmt);
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 err:
     if (sinf != NULL) {
         OPENSSL_free(sinf->name);
@@ -862,10 +879,31 @@ void tls1_get_requested_keyshare_groups(SSL_CONNECTION *s, const uint16_t **pgro
     }
 }
 
+/*
+ * Set *ptuples to the list of group tuple sizes and *ptupleslen to the number
+ * of tuples. The tuples returned here always partition exactly the group list
+ * returned by tls1_get_supported_groups().
+ */
 void tls1_get_group_tuples(SSL_CONNECTION *s, const size_t **ptuples,
     size_t *ptupleslen)
 {
     SSL_CTX *sctx = SSL_CONNECTION_GET_CTX(s);
+
+    if (tls1_suiteb(s)) {
+        const uint16_t *groups;
+        size_t groupslen;
+
+        /*
+         * In Suite B mode the fixed group list forms a single tuple. Derive
+         * its size from the list tls1_get_supported_groups() actually returns
+         * rather than repeating the Suite B profile selection here.
+         */
+        tls1_get_supported_groups(s, &groups, &groupslen);
+        *ptuples = groupslen == OSSL_NELEM(suiteb_curves) ? suiteb_tuples_both
+                                                          : suiteb_tuples_one;
+        *ptupleslen = 1;
+        return;
+    }
 
     if (s->ext.supportedgroups == NULL) {
         *ptuples = sctx->ext.tuples;
@@ -986,6 +1024,8 @@ int tls1_get0_implemented_groups(int min_proto_version, int max_proto_version,
             continue;
         if (grps->maxtls > 0 && min_proto_version > 0
             && grps->maxtls < min_proto_version)
+            continue;
+        if (grps->mintls < 0 || grps->maxtls < 0)
             continue;
 
         if ((gix = OPENSSL_malloc(sizeof(*gix))) == NULL)
@@ -1315,7 +1355,6 @@ static int gid_cb(const char *elem, int len, void *arg)
     int ignore_unknown = 0;
     int add_keyshare = 0;
     int remove_group = 0;
-    size_t restored_prefix_index = 0;
     char *restored_default_group_string;
     int continue_while_loop = 1;
 
@@ -1368,6 +1407,7 @@ static int gid_cb(const char *elem, int len, void *arg)
                 if ((size_t)len == (strlen(default_group_strings[i].list_name))
                     && OPENSSL_strncasecmp(default_group_strings[i].list_name, elem, len) == 0) {
                     int saved_first;
+                    char prefix[2] = "";
 
                     /*
                      * We're asked to insert an entire list of groups from a
@@ -1384,19 +1424,16 @@ static int gid_cb(const char *elem, int len, void *arg)
                      * First, we restore any keyshare prefix in a new zero-terminated string
                      * (if not already present)
                      */
-                    restored_default_group_string = OPENSSL_malloc(1 /* max prefix length */ + strlen(default_group_strings[i].group_string) + 1 /* \0 */);
-                    if (restored_default_group_string == NULL)
-                        return 0;
+                    /* Remark: we tolerate a duplicated keyshare indicator here */
                     if (add_keyshare
-                        /* Remark: we tolerate a duplicated keyshare indicator here */
                         && default_group_strings[i].group_string[0]
                             != KEY_SHARE_INDICATOR_CHARACTER)
-                        restored_default_group_string[restored_prefix_index++] = KEY_SHARE_INDICATOR_CHARACTER;
-
-                    memcpy(restored_default_group_string + restored_prefix_index,
-                        default_group_strings[i].group_string,
-                        strlen(default_group_strings[i].group_string));
-                    restored_default_group_string[strlen(default_group_strings[i].group_string) + restored_prefix_index] = '\0';
+                        prefix[0] = KEY_SHARE_INDICATOR_CHARACTER;
+                    if (ossl_asprintf(&restored_default_group_string,
+                            "%s%s", prefix,
+                            default_group_strings[i].group_string)
+                        < 0)
+                        return 0;
                     /*
                      * Append first tuple of result to current tuple, and don't
                      * terminate the last tuple until we return to a top-level
@@ -2307,6 +2344,7 @@ static const uint16_t tls_default_sigalg[] = {
 
 int ssl_setup_sigalgs(SSL_CTX *ctx)
 {
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
     size_t i, cache_idx, sigalgs_len, enabled;
     const SIGALG_LOOKUP *lu;
     SIGALG_LOOKUP *cache = NULL;
@@ -2327,7 +2365,7 @@ int ssl_setup_sigalgs(SSL_CTX *ctx)
     if (tls12_sigalgs_list == NULL)
         goto err;
 
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     /* First fill cache and tls12_sigalgs list from legacy algorithm list */
     for (i = 0, lu = sigalg_lookup_tbl;
         i < OSSL_NELEM(sigalg_lookup_tbl); lu++, i++) {
@@ -2383,7 +2421,7 @@ int ssl_setup_sigalgs(SSL_CTX *ctx)
         cache[cache_idx].advertise = 0;
         cache_idx++;
     }
-    ERR_pop_to_mark();
+    ERR_HANDLE_pop_to_mark(&hdl);
 
     enabled = 0;
     for (i = 0; i < OSSL_NELEM(tls12_sigalgs); ++i) {
@@ -2425,27 +2463,20 @@ err:
     return ret;
 }
 
-#define SIGLEN_BUF_INCREMENT 100
-
 char *SSL_get1_builtin_sigalgs(OSSL_LIB_CTX *libctx)
 {
-    size_t i, maxretlen = SIGLEN_BUF_INCREMENT;
+    size_t i;
     const SIGALG_LOOKUP *lu;
     EVP_PKEY *tmpkey = EVP_PKEY_new();
-    char *retval = OPENSSL_malloc(maxretlen);
-
-    if (retval == NULL)
-        return NULL;
-
-    /* ensure retval string is NUL terminated */
-    retval[0] = (char)0;
+    char *retval = NULL;
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     for (i = 0, lu = sigalg_lookup_tbl;
         i < OSSL_NELEM(sigalg_lookup_tbl); lu++, i++) {
         EVP_PKEY_CTX *pctx;
         int enabled = 1;
 
-        ERR_set_mark();
+        ERR_HANDLE_set_mark(&hdl);
         /* Check hash is available in some provider. */
         if (lu->hash != NID_undef) {
             EVP_MD *hash = EVP_MD_fetch(libctx, OBJ_nid2ln(lu->hash), NULL);
@@ -2453,7 +2484,7 @@ char *SSL_get1_builtin_sigalgs(OSSL_LIB_CTX *libctx)
             /* If unable to create we assume the hash algorithm is unavailable */
             if (hash == NULL) {
                 enabled = 0;
-                ERR_pop_to_mark();
+                ERR_HANDLE_pop_to_mark(&hdl);
                 continue;
             }
             EVP_MD_free(hash);
@@ -2461,34 +2492,33 @@ char *SSL_get1_builtin_sigalgs(OSSL_LIB_CTX *libctx)
 
         if (!EVP_PKEY_set_type(tmpkey, lu->sig)) {
             enabled = 0;
-            ERR_pop_to_mark();
+            ERR_HANDLE_pop_to_mark(&hdl);
             continue;
         }
         pctx = EVP_PKEY_CTX_new_from_pkey(libctx, tmpkey, NULL);
         /* If unable to create pctx we assume the sig algorithm is unavailable */
         if (pctx == NULL)
             enabled = 0;
-        ERR_pop_to_mark();
+        ERR_HANDLE_pop_to_mark(&hdl);
         EVP_PKEY_CTX_free(pctx);
 
         if (enabled) {
             const char *sa = lu->name;
 
             if (sa != NULL) {
-                if (strlen(sa) + strlen(retval) + 1 >= maxretlen) {
-                    char *tmp;
+                char *new;
 
-                    maxretlen += SIGLEN_BUF_INCREMENT;
-                    tmp = OPENSSL_realloc(retval, maxretlen);
-                    if (tmp == NULL) {
-                        OPENSSL_free(retval);
-                        return NULL;
-                    }
-                    retval = tmp;
+                if (ossl_asprintf(&new, "%s%s%s",
+                        retval == NULL ? "" : retval,
+                        retval == NULL ? "" : ":",
+                        sa)
+                    < 0) {
+                    OPENSSL_free(retval);
+                    EVP_PKEY_free(tmpkey);
+                    return NULL;
                 }
-                if (strlen(retval) > 0)
-                    OPENSSL_strlcat(retval, ":", maxretlen);
-                OPENSSL_strlcat(retval, sa, maxretlen);
+                OPENSSL_free(retval);
+                retval = new;
             } else {
                 /* lu->name must not be NULL */
                 ERR_raise(ERR_LIB_SSL, ERR_R_INTERNAL_ERROR);
@@ -2497,6 +2527,8 @@ char *SSL_get1_builtin_sigalgs(OSSL_LIB_CTX *libctx)
     }
 
     EVP_PKEY_free(tmpkey);
+    if (retval == NULL)
+        retval = OPENSSL_strdup("");
     return retval;
 }
 
@@ -3140,7 +3172,7 @@ SSL_TICKET_STATUS tls_get_ticket_from_client(SSL_CONNECTION *s,
      * (e.g. TLSv1.3) behave as if no ticket present to permit stateful
      * resumption.
      */
-    if (s->version <= SSL3_VERSION || !tls_use_ticket(s))
+    if (!tls_use_ticket(s))
         return SSL_TICKET_NONE;
 
     ticketext = &hello->pre_proc_exts[TLSEXT_IDX_session_ticket];
@@ -3336,6 +3368,11 @@ SSL_TICKET_STATUS tls_decrypt_ticket(SSL_CONNECTION *s,
     slen += declen;
     p = sdec;
 
+    /*
+     * The ticket key callback may have called SSL_set_SSL_CTX(), which can
+     * free the context we started with, so fetch the current one here.
+     */
+    sctx = SSL_CONNECTION_GET_CTX(s);
     sess = d2i_SSL_SESSION_ex(NULL, &p, slen, sctx->libctx, sctx->propq);
     slen -= (int)(p - sdec);
     OPENSSL_free(sdec);
@@ -3998,9 +4035,7 @@ int tls1_set_sigalgs_list(SSL_CTX *ctx, CERT *c, const char *str, int client)
 {
     sig_cb_st sig;
     sig.sigalgcnt = 0;
-
-    if (ctx != NULL)
-        sig.ctx = ctx;
+    sig.ctx = ctx;
     if (!CONF_parse_list(str, ':', 1, sig_cb, &sig))
         return 0;
     if (sig.sigalgcnt == 0) {
@@ -4126,6 +4161,13 @@ static int tls1_check_sig_alg(SSL_CONNECTION *s, X509 *x, int default_nid)
             return 1;
         if (sigalg->sig != EVP_PKEY_RSA_PSS)
             continue;
+        /* Match an RSA-PSS signature by the digest in its parameters. */
+        if (sig_nid == NID_rsassaPss) {
+            if (X509_get_signature_info(x, &mdnid, NULL, NULL, NULL)
+                && mdnid == sigalg->hash)
+                return 1;
+            continue;
+        }
         /*
          * Accept RSA PKCS#1 signatures in certificates when the signature
          * algorithms include RSA-PSS with a matching digest algorithm.
@@ -4510,8 +4552,8 @@ EVP_PKEY *ssl_get_auto_dh(SSL_CONNECTION *s)
 
     tmpl = OSSL_PARAM_BLD_new();
     if (tmpl == NULL
-        || !OSSL_PARAM_BLD_push_BN(tmpl, OSSL_PKEY_PARAM_FFC_P, p)
-        || !OSSL_PARAM_BLD_push_uint(tmpl, OSSL_PKEY_PARAM_FFC_G, 2))
+        || !OSSL_PARAM_BLD_push_BN(tmpl, OSSL_PKEY_PARAM_ffc_p, p)
+        || !OSSL_PARAM_BLD_push_uint(tmpl, OSSL_PKEY_PARAM_ffc_g, 2))
         goto err;
 
     params = OSSL_PARAM_BLD_to_param(tmpl);
@@ -5016,7 +5058,7 @@ int ssl_hmac_init(SSL_HMAC *ctx, void *key, size_t len, char *md)
     OSSL_PARAM params[2], *p = params;
 
     if (ctx->ctx != NULL) {
-        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, md, 0);
+        *p++ = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_digest, md, 0);
         *p = OSSL_PARAM_construct_end();
         if (EVP_MAC_init(ctx->ctx, key, len, params))
             return 1;

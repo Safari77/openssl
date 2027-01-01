@@ -724,6 +724,12 @@ void CRYPTO_gcm128_setiv(GCM128_CONTEXT *ctx, const unsigned char *iv,
         ctx->Yi.d[3] = ctr;
 }
 
+/*
+ * Returns:
+ * -  0: success
+ * - -1: error, AAD length overflow
+ * - -2: error, AAD follows the payload -> out of order
+ */
 int CRYPTO_gcm128_aad(GCM128_CONTEXT *ctx, const unsigned char *aad,
     size_t len)
 {
@@ -735,7 +741,11 @@ int CRYPTO_gcm128_aad(GCM128_CONTEXT *ctx, const unsigned char *aad,
         return -2;
 
     alen += len;
-    if (alen > (U64(1) << 61) || (sizeof(len) == 8 && alen < len))
+    /*
+     * As per NIST SP 800-38D Section 5.2.1.1 maximum AAD length is 2^64 - 1 bits
+     * which truncates to 2^61 - 1 bytes
+     */
+    if (alen >= (U64(1) << 61) || (sizeof(len) == 8 && alen < len))
         return -1;
     ctx->len.u[0] = alen;
 

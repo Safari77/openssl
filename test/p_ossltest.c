@@ -284,7 +284,7 @@ IMPLEMENT_digest_functions(testsha256, SHA256_CTX,
     ossltest_dgst_init, ossltest_dgst_update, ossltest_SHA256_final)
 
 IMPLEMENT_digest_functions(testsha384, SHA512_CTX,
-    SHA512_CBLOCK, SHA512_DIGEST_LENGTH, SHA2_FLAGS,
+    SHA512_CBLOCK, SHA384_DIGEST_LENGTH, SHA2_FLAGS,
     ossltest_dgst_init, ossltest_dgst_update, ossltest_SHA384_final)
 
 IMPLEMENT_digest_functions(testsha512, SHA512_CTX,
@@ -551,6 +551,8 @@ static int ossl_test_aes128cbc_final(void *vprovctx, unsigned char *out, size_t 
     int ret;
 
     ret = EVP_CipherFinal_ex(ctx->sub_ctx, out, &soutl);
+    if (ret == 1)
+        *outl = (size_t)soutl;
 
     return ret;
 }
@@ -888,11 +890,8 @@ static int ossl_test_aes128ecb_final(void *vprovctx, unsigned char *out, size_t 
     int ret;
 
     ret = EVP_CipherFinal_ex(ctx->sub_ctx, out, &soutl);
-
-    if (ret == 0 || soutl < 0)
-        return 0;
-
-    *outl = (size_t)soutl;
+    if (ret == 1)
+        *outl = (size_t)soutl;
 
     return ret;
 }

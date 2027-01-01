@@ -36,6 +36,10 @@ extern const OSSL_DISPATCH ossl_cshake_keccak_128_functions[];
 extern const OSSL_DISPATCH ossl_cshake_keccak_256_functions[];
 extern const OSSL_DISPATCH ossl_cshake_128_functions[];
 extern const OSSL_DISPATCH ossl_cshake_256_functions[];
+extern const OSSL_DISPATCH ossl_turboshake_128_functions[];
+extern const OSSL_DISPATCH ossl_turboshake_256_functions[];
+extern const OSSL_DISPATCH ossl_kt_128_functions[];
+extern const OSSL_DISPATCH ossl_kt_256_functions[];
 extern const OSSL_DISPATCH ossl_blake2s256_functions[];
 extern const OSSL_DISPATCH ossl_blake2b512_functions[];
 extern const OSSL_DISPATCH ossl_md5_functions[];
@@ -362,9 +366,11 @@ extern const OSSL_DISPATCH ossl_ml_kem_768_keymgmt_functions[];
 extern const OSSL_DISPATCH ossl_ml_kem_1024_keymgmt_functions[];
 #ifndef OPENSSL_NO_EC
 #ifndef OPENSSL_NO_ECX
+extern const OSSL_DISPATCH ossl_mlx_x25519_512_kem_kmgmt_functions[];
 extern const OSSL_DISPATCH ossl_mlx_x25519_kem_kmgmt_functions[];
 extern const OSSL_DISPATCH ossl_mlx_x448_kem_kmgmt_functions[];
 #endif
+extern const OSSL_DISPATCH ossl_mlx_p256_512_kem_kmgmt_functions[];
 extern const OSSL_DISPATCH ossl_mlx_p256_kem_kmgmt_functions[];
 extern const OSSL_DISPATCH ossl_mlx_p384_kem_kmgmt_functions[];
 #ifndef OPENSSL_NO_SM2

@@ -140,6 +140,9 @@ static int aes_ocb_init(void *vctx, const unsigned char *key, size_t keylen,
         }
         if (!ctx->base.hw->init(&ctx->base, key, keylen))
             return 0;
+        /* Re-apply an already applied nonce under the new key. */
+        if (iv == NULL && ctx->iv_state == IV_STATE_COPIED)
+            ctx->iv_state = IV_STATE_BUFFERED;
     }
     return aes_ocb_set_ctx_params(ctx, params);
 }
@@ -251,6 +254,11 @@ static int aes_ocb_block_update(void *vctx, unsigned char *out, size_t *outl,
         return 1;
     }
 
+    if (in == NULL) {
+        ERR_raise(ERR_LIB_PROV, ERR_R_PASSED_NULL_PARAMETER);
+        return 0;
+    }
+
     /* Are we dealing with AAD or normal data here? */
     if (out == NULL) {
         buf = ctx->aad_buf;
@@ -283,6 +291,10 @@ static int aes_ocb_block_final(void *vctx, unsigned char *out, size_t *outl,
      */
     *outl = 0;
     if (ctx->data_buf_len > 0) {
+        if (outsize < ctx->data_buf_len) {
+            ERR_raise(ERR_LIB_PROV, PROV_R_OUTPUT_BUFFER_TOO_SMALL);
+            return 0;
+        }
         if (!aes_generic_ocb_cipher(ctx, ctx->data_buf, out, ctx->data_buf_len))
             return 0;
         *outl = ctx->data_buf_len;
@@ -511,6 +523,10 @@ static int aes_ocb_cipher(void *vctx, unsigned char *out, size_t *outl,
      */
     if (in == NULL)
         return aes_ocb_block_final(vctx, out, outl, outsize);
+
+    /* A NULL output passes AAD, as with Update */
+    if (out == NULL)
+        return aes_ocb_block_update(vctx, out, outl, outsize, in, inl);
 
     if (outsize < inl) {
         ERR_raise(ERR_LIB_PROV, PROV_R_OUTPUT_BUFFER_TOO_SMALL);

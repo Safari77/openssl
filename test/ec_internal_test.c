@@ -1,5 +1,5 @@
 /*
- * Copyright 2019-2025 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
  *
  * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
@@ -436,6 +436,41 @@ err:
     return testresult;
 }
 
+/*
+ * Test that reusing an ECPKPARAMETERS object for a call that fails does not
+ * touch the CHOICE member that was released on entry.
+ */
+static int ecpkparams_reuse_error_test(void)
+{
+    EC_GROUP *grp = NULL;
+    ECPKPARAMETERS *params = NULL;
+    int testresult = 0;
+
+    if (!TEST_ptr(grp = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1)))
+        goto err;
+
+    /* Populate the explicit parameters arm of the CHOICE. */
+    EC_GROUP_set_asn1_flag(grp, OPENSSL_EC_EXPLICIT_CURVE);
+    if (!TEST_ptr(params = EC_GROUP_get_ecpkparameters(grp, NULL)))
+        goto err;
+
+    /* Take the named curve arm and make it fail on the undefined NID. */
+    EC_GROUP_set_curve_name(grp, NID_undef);
+    EC_GROUP_set_asn1_flag(grp, OPENSSL_EC_NAMED_CURVE);
+
+    /* On failure the passed in object is consumed, so do not free it again. */
+    params = EC_GROUP_get_ecpkparameters(grp, params);
+    if (!TEST_ptr_null(params))
+        goto err;
+    testresult = 1;
+
+err:
+    ECPKPARAMETERS_free(params);
+    EC_GROUP_free(grp);
+
+    return testresult;
+}
+
 static int ecpkparams_i2d2i_test(int n)
 {
     EC_GROUP *g1 = NULL, *g2 = NULL;
@@ -537,6 +572,79 @@ err:
     return ret;
 }
 
+static int check_inverse_ord(const EC_GROUP *group, const BIGNUM *order,
+    const BIGNUM *x, BN_CTX *ctx)
+{
+    BIGNUM *got, *want;
+    int ret = 0;
+
+    BN_CTX_start(ctx);
+    got = BN_CTX_get(ctx);
+    if (!TEST_ptr(want = BN_CTX_get(ctx))
+        || !TEST_true(ossl_ec_group_do_inverse_ord(group, got, x, ctx)))
+        goto err;
+    /* the generic code path returns a "fixed top" result */
+    bn_correct_top(got);
+    if (!TEST_ptr(BN_mod_inverse(want, x, order, ctx))
+        || !TEST_BN_eq(got, want))
+        goto err;
+
+    ret = 1;
+err:
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+/*
+ * Checks ossl_ec_group_do_inverse_ord() against BN_mod_inverse() on each
+ * built-in curve; some EC_METHODs (e.g. ecp_nistz256 for P-256) use their
+ * own addition chain.
+ */
+static int inverse_mod_ord_test(int n)
+{
+    BN_CTX *ctx = NULL;
+    EC_GROUP *group = NULL;
+    BIGNUM *x, *nm1;
+    const BIGNUM *order;
+    int nid = curves[n].nid;
+    int ret = 0;
+
+    if (nid == NID_ipsec4 || nid == NID_ipsec3)
+        return TEST_skip("curve %s has non-prime order", OBJ_nid2sn(nid));
+
+    TEST_info("Testing curve %s\n", OBJ_nid2sn(nid));
+
+    if (!TEST_ptr(ctx = BN_CTX_new()))
+        return 0;
+    BN_CTX_start(ctx);
+    if (!TEST_ptr(group = EC_GROUP_new_by_curve_name(nid)))
+        goto err;
+
+    x = BN_CTX_get(ctx);
+    if (!TEST_ptr(nm1 = BN_CTX_get(ctx))
+        || !TEST_ptr(order = EC_GROUP_get0_order(group))
+        || !TEST_true(BN_sub(nm1, order, BN_value_one())))
+        goto err;
+
+    /* test 1, 2, order - 1, and one random value in [1, order) */
+    if (!TEST_true(BN_one(x))
+        || !check_inverse_ord(group, order, x, ctx)
+        || !TEST_true(BN_set_word(x, 2))
+        || !check_inverse_ord(group, order, x, ctx)
+        || !check_inverse_ord(group, order, nm1, ctx)
+        || !TEST_true(BN_rand_range(x, nm1))
+        || !TEST_true(BN_add_word(x, 1))
+        || !check_inverse_ord(group, order, x, ctx))
+        goto err;
+
+    ret = 1;
+err:
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    EC_GROUP_free(group);
+    return ret;
+}
+
 int setup_tests(void)
 {
     crv_len = EC_get_builtin_curves(NULL, 0);
@@ -556,8 +664,10 @@ int setup_tests(void)
 #endif
     ADD_TEST(set_private_key);
     ADD_TEST(decoded_flag_test);
+    ADD_TEST(ecpkparams_reuse_error_test);
     ADD_ALL_TESTS(ecpkparams_i2d2i_test, (int)crv_len);
     ADD_TEST(named_group_creation_test);
+    ADD_ALL_TESTS(inverse_mod_ord_test, (int)crv_len);
 
     return 1;
 }

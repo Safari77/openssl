@@ -115,6 +115,7 @@ int asn1_d2i_read_bio(BIO *in, BUF_MEM **pb)
     size_t off = 0;
     size_t len = 0;
     size_t diff;
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     const unsigned char *q;
     long slen;
@@ -126,7 +127,7 @@ int asn1_d2i_read_bio(BIO *in, BUF_MEM **pb)
         return -1;
     }
 
-    ERR_set_mark();
+    ERR_HANDLE_set_mark(&hdl);
     for (;;) {
         diff = len - off;
         if (want >= diff) {
@@ -149,9 +150,7 @@ int asn1_d2i_read_bio(BIO *in, BUF_MEM **pb)
                  * truncated.  Only a clean EOF at a top-level object boundary
                  * (i == 0, diff == 0, eos == 0) is the normal end of input:
                  * fail without queuing an error so that callers looping over
-                 * concatenated DER values (e.g. the libcrypto d2i_*_bio()
-                 * consumers in CPython's ssl module) terminate cleanly instead
-                 * of seeing a spurious ASN1_R_NOT_ENOUGH_DATA.
+                 * concatenated DER values terminate cleanly.
                  */
                 if (i < 0 || diff != 0 || eos != 0)
                     ERR_raise(ERR_LIB_ASN1, ASN1_R_NOT_ENOUGH_DATA);
@@ -235,8 +234,8 @@ int asn1_d2i_read_bio(BIO *in, BUF_MEM **pb)
             e = ERR_GET_REASON(ERR_peek_last_error());
             if (e != ASN1_R_TOO_LONG)
                 goto err;
-            ERR_pop_to_mark();
-            ERR_set_mark();
+            ERR_HANDLE_pop_to_mark(&hdl);
+            ERR_HANDLE_set_mark(&hdl);
         }
         off += q - p; /* end of data */
 
@@ -316,10 +315,10 @@ int asn1_d2i_read_bio(BIO *in, BUF_MEM **pb)
     }
 
     *pb = b;
-    ERR_clear_last_mark();
+    ERR_HANDLE_clear_last_mark(&hdl);
     return (int)off;
 err:
-    ERR_clear_last_mark();
+    ERR_HANDLE_clear_last_mark(&hdl);
     BUF_MEM_free(b);
     return -1;
 }

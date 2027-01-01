@@ -19,7 +19,7 @@
 #define CHACHA20_POLY1305_KEYLEN CHACHA_KEY_SIZE
 #define CHACHA20_POLY1305_BLKLEN 1
 #define CHACHA20_POLY1305_MAX_IVLEN 12
-#define CHACHA20_POLY1305_MODE 0
+#define CHACHA20_POLY1305_MODE EVP_CIPH_STREAM_CIPHER
 #define CHACHA20_POLY1305_FLAGS (PROV_CIPHER_FLAG_AEAD \
     | PROV_CIPHER_FLAG_CUSTOM_IV)
 
@@ -88,7 +88,8 @@ static void chacha20_poly1305_freectx(void *vctx)
 
 static int chacha20_poly1305_get_params(OSSL_PARAM params[])
 {
-    return ossl_cipher_generic_get_params(params, 0, CHACHA20_POLY1305_FLAGS,
+    return ossl_cipher_generic_get_params(params,
+        CHACHA20_POLY1305_MODE, CHACHA20_POLY1305_FLAGS,
         CHACHA20_POLY1305_KEYLEN * 8,
         CHACHA20_POLY1305_BLKLEN * 8,
         CHACHA20_POLY1305_IVLEN * 8);
@@ -114,8 +115,10 @@ static int chacha20_poly1305_get_ctx_params(void *vctx, OSSL_PARAM params[])
         return 0;
     }
 
+    /* tag_len == 0 means no tag set yet, report the default */
     if (p.taglen != NULL
-        && !OSSL_PARAM_set_size_t(p.taglen, ctx->tag_len)) {
+        && !OSSL_PARAM_set_size_t(p.taglen,
+            ctx->tag_len == 0 ? POLY1305_BLOCK_SIZE : ctx->tag_len)) {
         ERR_raise(ERR_LIB_PROV, PROV_R_FAILED_TO_SET_PARAMETER);
         return 0;
     }
@@ -288,6 +291,11 @@ static int chacha20_poly1305_cipher(void *vctx, unsigned char *out,
     if (!ossl_prov_is_running())
         return 0;
 
+    if (!ctx->key_set) {
+        ERR_raise(ERR_LIB_PROV, PROV_R_NO_KEY_SET);
+        return 0;
+    }
+
     if (outsize < inl) {
         ERR_raise(ERR_LIB_PROV, PROV_R_OUTPUT_BUFFER_TOO_SMALL);
         return 0;
@@ -317,6 +325,11 @@ static int chacha20_poly1305_update(void *vctx, unsigned char *out,
         return 1;
     }
 
+    if (in == NULL) {
+        ERR_raise(ERR_LIB_PROV, ERR_R_PASSED_NULL_PARAMETER);
+        return 0;
+    }
+
     return chacha20_poly1305_cipher(vctx, out, outl, outsize, in, inl);
 }
 
@@ -328,6 +341,11 @@ static int chacha20_poly1305_final(void *vctx, unsigned char *out, size_t *outl,
 
     if (!ossl_prov_is_running())
         return 0;
+
+    if (!ctx->base.key_set) {
+        ERR_raise(ERR_LIB_PROV, PROV_R_NO_KEY_SET);
+        return 0;
+    }
 
     /* The tag must be set before actually decrypting data */
     if (!ctx->base.enc && ctx->tag_len == 0) {

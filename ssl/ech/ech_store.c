@@ -1,7 +1,7 @@
 /*
  * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
  *
- * Licensed under the OpenSSL license (the "License").  You may not use
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
  * this file except in compliance with the License.  You can obtain a copy
  * in the file LICENSE in the source distribution or at
  * https://www.openssl.org/source/license.html
@@ -455,7 +455,7 @@ static int ech_decode_one_entry(OSSL_ECHSTORE_ENTRY **rent, PACKET *pkt,
         goto err;
     if (priv != NULL) {
         if (EVP_PKEY_get_octet_string_param(priv,
-                OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY,
+                OSSL_PKEY_PARAM_encoded_public_key,
                 test_pub, OSSL_ECH_CRYPTO_VAR_SIZE,
                 &test_publen)
             != 1) {

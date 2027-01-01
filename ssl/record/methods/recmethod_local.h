@@ -23,11 +23,6 @@ typedef struct dtls_bitmap_st {
     uint64_t max_seq_num;
 } DTLS_BITMAP;
 
-typedef struct ssl_mac_buf_st {
-    unsigned char *mac;
-    int alloced;
-} SSL_MAC_BUF;
-
 typedef struct tls_buffer_st {
     /* at least SSL3_RT_MAX_PACKET_SIZE bytes */
     unsigned char *buf;
@@ -118,7 +113,7 @@ struct record_functions_st {
      *    1: Success or MtE decryption failed (MAC will be randomised)
      */
     int (*cipher)(OSSL_RECORD_LAYER *rl, TLS_RL_RECORD *recs, size_t n_recs,
-        int sending, SSL_MAC_BUF *macs, size_t macsize);
+        int sending, unsigned char **macs, size_t macsize);
     /* Returns 1 for success or 0 for error */
     int (*mac)(OSSL_RECORD_LAYER *rl, TLS_RL_RECORD *rec, unsigned char *md,
         int sending);
@@ -353,6 +348,15 @@ struct ossl_record_layer_st {
     /* records being received in the current epoch */
     DTLS_BITMAP bitmap;
 
+    /*
+     * DTLS 1.3 read layers only. The immediately preceding read epoch's
+     * record layer, retained (instead of freed) across an epoch bump so a
+     * retransmission of the message that caused the bump can still be
+     * authenticated with its own now-superseded keys and bitmap, if the
+     * ACK we sent for it was lost.
+     */
+    OSSL_RECORD_LAYER *prev_epoch_rl;
+
     /* DTLS curr mtu size */
     size_t curr_mtu;
 
@@ -469,6 +473,7 @@ size_t dtls_get_rec_header_size(uint8_t hdr_first_byte);
 int dtls_crypt_sequence_number(EVP_CIPHER_CTX *ctx, unsigned char *seq, size_t seqlen,
     unsigned char *rec_data);
 int dtls_get_more_records(OSSL_RECORD_LAYER *rl);
+int dtls_prev_epoch_allows_type(const OSSL_RECORD_LAYER *crypto_rl, int type);
 
 int dtls_prepare_record_header(OSSL_RECORD_LAYER *rl,
     WPACKET *thispkt,
@@ -526,6 +531,7 @@ int tls_set_options(OSSL_RECORD_LAYER *rl, const OSSL_PARAM *options);
 const COMP_METHOD *tls_get_compression(OSSL_RECORD_LAYER *rl);
 void tls_set_max_frag_len(OSSL_RECORD_LAYER *rl, size_t max_frag_len);
 int tls_setup_read_buffer(OSSL_RECORD_LAYER *rl);
+int tls_release_read_buffer(OSSL_RECORD_LAYER *rl);
 int tls_setup_write_buffer(OSSL_RECORD_LAYER *rl, size_t numwpipes,
     size_t firstlen, size_t nextlen);
 
@@ -592,7 +598,5 @@ int tls_write_records_default(OSSL_RECORD_LAYER *rl,
 #define TLS_BUFFER_add_offset(b, o) ((b)->offset += (o))
 #define TLS_BUFFER_set_app_buffer(b, l) ((b)->app_buffer = (l))
 #define TLS_BUFFER_is_app_buffer(b) ((b)->app_buffer)
-
-void ossl_tls_buffer_release(TLS_BUFFER *b);
 
 #endif /* !defined(OSSL_SSL_RECORD_METHODS_RECMETHOD_LOCAL_H) */

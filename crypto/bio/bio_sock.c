@@ -39,6 +39,7 @@ static int wsa_init_done = 0;
 #include <sys/select.h>
 #endif
 #endif
+#include "crypto/err.h"
 #include "internal/sockets.h" /* for openssl_fdset() */
 
 #ifndef OPENSSL_NO_DEPRECATED_1_1_0
@@ -65,7 +66,7 @@ int BIO_get_host_ip(const char *str, unsigned char *ip)
         }
         BIO_ADDRINFO_free(res);
     } else {
-        ERR_add_error_data(2, "host=", str);
+        ossl_err_add_error_fmt("host=%s", ossl_string_or_null(str));
     }
 
     return ret;
@@ -93,7 +94,7 @@ int BIO_get_port(const char *str, unsigned short *port_ptr)
         }
         BIO_ADDRINFO_free(res);
     } else {
-        ERR_add_error_data(2, "host=", str);
+        ossl_err_add_error_fmt("host=%s", str);
     }
 
     return ret;
@@ -307,20 +308,13 @@ int BIO_accept(int sock, char **ip_port)
     if (ip_port != NULL) {
         char *host = BIO_ADDR_hostname_string(&res, 1);
         char *port = BIO_ADDR_service_string(&res, 1);
-        if (host != NULL && port != NULL) {
-            *ip_port = OPENSSL_zalloc(strlen(host) + strlen(port) + 2);
-        } else {
+
+        if (host == NULL || port == NULL
+            || ossl_asprintf(ip_port, "%s:%s", host, port) < 0) {
             *ip_port = NULL;
             ERR_raise(ERR_LIB_BIO, ERR_R_BIO_LIB);
-        }
-
-        if (*ip_port == NULL) {
             BIO_closesocket(ret);
             ret = (int)INVALID_SOCKET;
-        } else {
-            strcpy(*ip_port, host);
-            strcat(*ip_port, ":");
-            strcat(*ip_port, port);
         }
         OPENSSL_free(host);
         OPENSSL_free(port);

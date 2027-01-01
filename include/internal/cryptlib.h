@@ -20,6 +20,7 @@
 
 #include "internal/common.h"
 
+#include <stdarg.h>
 #include <openssl/crypto.h>
 #include <openssl/buffer.h>
 #include <openssl/bio.h>
@@ -127,14 +128,34 @@ int ossl_lib_ctx_is_global_default(OSSL_LIB_CTX *ctx);
 
 /* Functions to retrieve pointers to data by index */
 void *ossl_lib_ctx_get_data(OSSL_LIB_CTX *, int /* index */);
+/**
+ * @brief Check whether providers were loaded since the methods for an
+ * operation were last constructed.
+ * @param[in] ctx the library context, NULL for the default one
+ * @param[in] op the operation identity, one of the OSSL_OP_ values
+ * @returns 1 if new providers are loaded or the flag could not be read,
+ *          0 otherwise
+ */
+int ossl_lib_ctx_get_new_providers_loaded(OSSL_LIB_CTX *ctx, int op);
+/**
+ * @brief Flag for every operation that new providers have been loaded.
+ * @param[in] ctx the library context, NULL for the default one
+ * @returns 1 on success, 0 on failure
+ */
+int ossl_lib_ctx_set_new_providers_loaded(OSSL_LIB_CTX *ctx);
+/**
+ * @brief Clear the new providers loaded flag of an operation.
+ * @param[in] ctx the library context, NULL for the default one
+ * @param[in] op the operation identity, one of the OSSL_OP_ values
+ * @returns 1 on success, 0 on failure
+ */
+int ossl_lib_ctx_clear_new_providers_loaded(OSSL_LIB_CTX *ctx, int op);
 
 void ossl_lib_ctx_default_deinit(void);
 OSSL_EX_DATA_GLOBAL *ossl_lib_ctx_get_ex_data_global(OSSL_LIB_CTX *ctx);
 
 const char *ossl_lib_ctx_get_descriptor(OSSL_LIB_CTX *libctx);
 
-int ossl_crypto_new_ex_data_ex(OSSL_LIB_CTX *ctx, int class_index, void *obj,
-    CRYPTO_EX_DATA *ad);
 int ossl_crypto_get_ex_new_index_ex(OSSL_LIB_CTX *ctx, int class_index,
     long argl, void *argp,
     CRYPTO_EX_new *new_func,
@@ -195,6 +216,41 @@ int ossl_strtoint(const char *str, char **endptr, int base, int *result);
  *  and returns the number of bytes written
  */
 size_t ossl_to_hex(char *buf, uint8_t n);
+
+/**
+ * @brief Portable asprintf() backed by OPENSSL_malloc().
+ *
+ * On failure nothing remains allocated and *str is set to NULL.
+ *
+ * @param str    receives the allocated buffer, to be freed with OPENSSL_free()
+ * @param format printf-style format string
+ * @returns bytes written on success, or -1 on error
+ */
+int ossl_asprintf(char **str, const char *format, ...)
+#if defined(__has_attribute)
+#if __has_attribute(format)
+    __attribute__((__format__(__printf__, 2, 3)))
+#endif
+#endif
+    ;
+
+/**
+ * @brief va_list form of ossl_asprintf().
+ *
+ * On failure nothing remains allocated and *str is set to NULL.
+ *
+ * @param str    receives the allocated buffer, to be freed with OPENSSL_free()
+ * @param format printf-style format string
+ * @param args   variadic arguments; consumed by the call
+ * @returns bytes written on success, or -1 on error
+ */
+int ossl_vasprintf(char **str, const char *format, va_list args)
+#if defined(__has_attribute)
+#if __has_attribute(format)
+    __attribute__((__format__(__printf__, 2, 0)))
+#endif
+#endif
+    ;
 
 STACK_OF(SSL_COMP) *ossl_load_builtin_compressions(void);
 void ossl_free_compression_methods_int(STACK_OF(SSL_COMP) *methods);

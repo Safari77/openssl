@@ -377,9 +377,9 @@ static int s390x_aes_gcm_aad_update(PROV_GCM_CTX *ctx,
     unsigned int fc;
     int n, rem;
 
-    /* If already processed pt/ct then error */
+    /* If already processed pt/ct then error (out-of-order AAD) */
     if (kma->tpcl != 0)
-        return 0;
+        return -2;
 
     /* update the total aad length */
     alen = kma->taadl + len;
@@ -555,7 +555,8 @@ static int s390x_aes_ccm_initkey(PROV_CCM_CTX *ctx,
     /* Store encoded m and l. */
     sctx->ccm.s390x.nonce.b[0] = ((ctx->l - 1) & 0x7)
         | (((ctx->m - 2) >> 1) & 0x7) << 3;
-    memset(sctx->ccm.s390x.nonce.b + 1, 0, sizeof(sctx->ccm.s390x.nonce.b));
+    memset(sctx->ccm.s390x.nonce.b + 1, 0,
+        sizeof(sctx->ccm.s390x.nonce.b) - 1);
     sctx->ccm.s390x.blocks = 0;
     ctx->key_set = 1;
     return 1;
@@ -567,7 +568,12 @@ static int s390x_aes_ccm_setiv(PROV_CCM_CTX *ctx,
 {
     PROV_AES_CCM_CTX *sctx = (PROV_AES_CCM_CTX *)ctx;
 
-    sctx->ccm.s390x.nonce.b[0] &= ~S390X_CCM_AAD_FLAG;
+    /*
+     * Encode m and l for every message, they can be changed after the key
+     * was set. This clears the AAD flag as well.
+     */
+    sctx->ccm.s390x.nonce.b[0] = ((ctx->l - 1) & 0x7)
+        | (((ctx->m - 2) >> 1) & 0x7) << 3;
     sctx->ccm.s390x.nonce.g[1] = mlen;
     memcpy(sctx->ccm.s390x.nonce.b + 1, nonce, 15 - ctx->l);
     return 1;
@@ -741,7 +747,7 @@ static int s390x_aes_ccm_gettag(PROV_CCM_CTX *ctx,
 {
     PROV_AES_CCM_CTX *sctx = (PROV_AES_CCM_CTX *)ctx;
 
-    if (tlen > ctx->m)
+    if (tlen != ctx->msg_m)
         return 0;
     memcpy(tag, sctx->ccm.s390x.kmac.icv.b, tlen);
     return 1;
@@ -852,9 +858,14 @@ static int cipher_hw_aes_xts_s390x_initkey(PROV_CIPHER_CTX *ctx,
 {
     PROV_AES_XTS_CTX *xctx = (PROV_AES_XTS_CTX *)ctx;
     S390X_KM_XTS_PARAMS *km = &xctx->plat.s390x.param.km;
-    unsigned int fc, offs;
+    unsigned int fc, offs = 0;
     unsigned int dec = 0;
-    int supported = 0;
+    /*
+     * S390X_CAPBIT(82) and S390X_CAPBIT(84) expand to (1ULL << 45) and
+     * (1ULL << 43) respectively — bits above bit 31.  A plain |int| would
+     * be truncated to zero by GCC.  Use uint64_t to preserve all 64 bits.
+     */
+    uint64_t supported = 0;
 
     if (key != NULL) {
         switch (keylen) {
@@ -876,7 +887,7 @@ static int cipher_hw_aes_xts_s390x_initkey(PROV_CIPHER_CTX *ctx,
     }
 
     if (fc != 0)
-        supported = (OPENSSL_s390xcap_P.km[1] && S390X_CAPBIT(fc));
+        supported = (OPENSSL_s390xcap_P.km[1] & S390X_CAPBIT(fc));
     if (!supported) {
         xctx->plat.s390x.fc = 0;
         xctx->plat.s390x.offset = 0;
@@ -930,11 +941,11 @@ const PROV_CIPHER_HW *ossl_prov_cipher_hw_aes_xts_s390x(size_t keybits)
 {
     switch (keybits) {
     case (128 * 2):
-        if (OPENSSL_s390xcap_P.km[1] && S390X_CAPBIT(S390X_XTS_AES_128_MSA10))
+        if (OPENSSL_s390xcap_P.km[1] & S390X_CAPBIT(S390X_XTS_AES_128_MSA10))
             return &aes_xts_s390x;
         break;
     case (256 * 2):
-        if (OPENSSL_s390xcap_P.km[1] && S390X_CAPBIT(S390X_XTS_AES_256_MSA10))
+        if (OPENSSL_s390xcap_P.km[1] & S390X_CAPBIT(S390X_XTS_AES_256_MSA10))
             return &aes_xts_s390x;
         break;
     default:

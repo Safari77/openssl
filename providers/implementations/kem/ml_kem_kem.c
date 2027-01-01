@@ -18,6 +18,7 @@
 #include "crypto/ml_kem.h"
 #include "internal/cryptlib.h"
 #include "internal/fips.h"
+#include "internal/usdt.h"
 #include "prov/provider_ctx.h"
 #include "prov/implementations.h"
 #include "prov/securitycheck.h"
@@ -32,19 +33,24 @@ static OSSL_FUNC_kem_decapsulate_init_fn ml_kem_decapsulate_init;
 static OSSL_FUNC_kem_decapsulate_fn ml_kem_decapsulate;
 static OSSL_FUNC_kem_set_ctx_params_fn ml_kem_set_ctx_params;
 static OSSL_FUNC_kem_settable_ctx_params_fn ml_kem_settable_ctx_params;
+#ifdef FIPS_MODULE
+static OSSL_FUNC_kem_get_ctx_params_fn ml_kem_get_ctx_params;
+static OSSL_FUNC_kem_gettable_ctx_params_fn ml_kem_gettable_ctx_params;
+#endif
 
 typedef struct {
     ML_KEM_KEY *key;
     uint8_t entropy_buf[ML_KEM_RANDOM_BYTES];
     uint8_t *entropy;
     int op;
+    int test_entropy_used;
 } PROV_ML_KEM_CTX;
 
 static void *ml_kem_newctx(void *provctx)
 {
     PROV_ML_KEM_CTX *ctx;
 
-    if ((ctx = OPENSSL_malloc(sizeof(*ctx))) == NULL)
+    if (!ossl_prov_is_running())
         return NULL;
 
 #ifdef FIPS_MODULE
@@ -53,10 +59,7 @@ static void *ml_kem_newctx(void *provctx)
         return NULL;
 #endif
 
-    ctx->key = NULL;
-    ctx->entropy = NULL;
-    ctx->op = 0;
-    return ctx;
+    return OPENSSL_zalloc(sizeof(*ctx));
 }
 
 static void ml_kem_freectx(void *vctx)
@@ -68,6 +71,27 @@ static void ml_kem_freectx(void *vctx)
     OPENSSL_free(ctx);
 }
 
+#ifdef FIPS_MODULE
+static const OSSL_PARAM *ml_kem_gettable_ctx_params(ossl_unused void *vctx,
+    ossl_unused void *provctx)
+{
+    return ml_kem_get_ctx_params_list;
+}
+
+static int ml_kem_get_ctx_params(void *vctx, OSSL_PARAM params[])
+{
+    PROV_ML_KEM_CTX *ctx = vctx;
+    struct ml_kem_get_ctx_params_st p;
+
+    if (ctx == NULL || !ml_kem_get_ctx_params_decoder(params, &p))
+        return 0;
+    if (!OSSL_FIPS_IND_GET_PARAM_CONDITIONAL(p.ind,
+            !ctx->test_entropy_used))
+        return 0;
+    return 1;
+}
+#endif
+
 static int ml_kem_init(void *vctx, int op, void *key,
     const OSSL_PARAM params[])
 {
@@ -77,6 +101,7 @@ static int ml_kem_init(void *vctx, int op, void *key,
         return 0;
     ctx->key = key;
     ctx->op = op;
+    ctx->test_entropy_used = 0;
     if (ctx->entropy != NULL) {
         OPENSSL_cleanse(ctx->entropy, ML_KEM_RANDOM_BYTES);
         ctx->entropy = NULL;
@@ -93,7 +118,12 @@ static int ml_kem_encapsulate_init(void *vctx, void *vkey,
         ERR_raise(ERR_LIB_PROV, PROV_R_MISSING_KEY);
         return 0;
     }
-    return ml_kem_init(vctx, EVP_PKEY_OP_ENCAPSULATE, key, params);
+    if (!ml_kem_init(vctx, EVP_PKEY_OP_ENCAPSULATE, key, params))
+        return 0;
+
+    OSSL_USDT_new_context_with_data(vctx, "pk::encapsulate", { "pk::algorithm", OSSL_USDT_STRING("ML-KEM") });
+
+    return 1;
 }
 
 static int ml_kem_decapsulate_init(void *vctx, void *vkey,
@@ -105,7 +135,12 @@ static int ml_kem_decapsulate_init(void *vctx, void *vkey,
         ERR_raise(ERR_LIB_PROV, PROV_R_MISSING_KEY);
         return 0;
     }
-    return ml_kem_init(vctx, EVP_PKEY_OP_DECAPSULATE, key, params);
+    if (!ml_kem_init(vctx, EVP_PKEY_OP_DECAPSULATE, key, params))
+        return 0;
+
+    OSSL_USDT_new_context_with_data(vctx, "pk::decapsulate", { "pk::algorithm", OSSL_USDT_STRING("ML-KEM") });
+
+    return 1;
 }
 
 static int ml_kem_set_ctx_params(void *vctx, const OSSL_PARAM params[])
@@ -123,8 +158,10 @@ static int ml_kem_set_ctx_params(void *vctx, const OSSL_PARAM params[])
         ctx->entropy = ctx->entropy_buf;
         if (OSSL_PARAM_get_octet_string(p.ikme, (void **)&ctx->entropy,
                 len, &len)
-            && len == ML_KEM_RANDOM_BYTES)
+            && len == ML_KEM_RANDOM_BYTES) {
+            ctx->test_entropy_used = 1;
             return 1;
+        }
 
         /* Possibly, but much less likely wrong type */
         ERR_raise(ERR_LIB_PROV, PROV_R_INVALID_SEED_LENGTH);
@@ -263,5 +300,9 @@ const OSSL_DISPATCH ossl_ml_kem_asym_kem_functions[] = {
     { OSSL_FUNC_KEM_FREECTX, (OSSL_FUNC)ml_kem_freectx },
     { OSSL_FUNC_KEM_SET_CTX_PARAMS, (OSSL_FUNC)ml_kem_set_ctx_params },
     { OSSL_FUNC_KEM_SETTABLE_CTX_PARAMS, (OSSL_FUNC)ml_kem_settable_ctx_params },
+#ifdef FIPS_MODULE
+    { OSSL_FUNC_KEM_GET_CTX_PARAMS, (OSSL_FUNC)ml_kem_get_ctx_params },
+    { OSSL_FUNC_KEM_GETTABLE_CTX_PARAMS, (OSSL_FUNC)ml_kem_gettable_ctx_params },
+#endif
     OSSL_DISPATCH_END
 };

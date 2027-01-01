@@ -292,7 +292,7 @@ int ASN1_STRING_copy(ASN1_STRING *dst, const ASN1_STRING *str)
         return 0;
     dst->type = str->type;
     if (!ossl_asn1_string_set_internal(dst, str->data, str->length,
-            /*add_nul_byte=*/0))
+            /*add_nul_byte=*/1))
         return 0;
     /* Copy flags but preserve embed value */
     dst->flags &= ASN1_STRING_FLAG_EMBED;
@@ -433,7 +433,7 @@ int ossl_asn1_string_set_internal(ASN1_STRING *str, const uint8_t *data,
 
     if ((size_t)str->length != alloc_len) {
         uint8_t *c;
-        c = OPENSSL_realloc(str->length == 0 ? NULL : str->data, alloc_len);
+        c = OPENSSL_realloc(str->data, alloc_len);
         if (c == NULL)
             return 0;
         str->data = c;

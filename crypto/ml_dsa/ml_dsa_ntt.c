@@ -20,6 +20,13 @@ void ml_dsa_poly_ntt_inverse_avx2(uint32_t *p_coeff);
 void ml_dsa_poly_ntt_mult_avx2(const uint32_t *a, const uint32_t *b, uint32_t *out);
 #endif
 
+#if defined(OPENSSL_ML_DSA_AARCH64) && !defined(__AARCH64EB__)
+#include "arch/arm_arch.h"
+
+void ossl_ml_dsa_poly_ntt_armv8(uint32_t *p_coeff);
+void ossl_ml_dsa_poly_ntt_inverse_armv8(uint32_t *p_coeff);
+#endif
+
 /*
  * Function pointer types for NTT operations.
  * These allow selecting AVX2 or scalar implementations at initialization time.
@@ -30,14 +37,14 @@ typedef void (*ml_dsa_poly_ntt_mult_fn)(const POLY *lhs, const POLY *rhs,
     POLY *out);
 
 /* Forward declarations of scalar NTT functions */
-static void poly_ntt_scalar(POLY *p);
+void ossl_ml_dsa_poly_ntt_scalar(POLY *p);
 static void poly_ntt_inverse_scalar(POLY *p);
 static void poly_ntt_mult_scalar(const POLY *lhs, const POLY *rhs, POLY *out);
 
 /*
  * NTT function pointers - initialized to scalar implementations by default.
  */
-static ml_dsa_poly_ntt_fn poly_ntt_impl = poly_ntt_scalar;
+static ml_dsa_poly_ntt_fn poly_ntt_impl = ossl_ml_dsa_poly_ntt_scalar;
 static ml_dsa_poly_ntt_inverse_fn poly_ntt_inverse_impl = poly_ntt_inverse_scalar;
 static ml_dsa_poly_ntt_mult_fn poly_ntt_mult_impl = poly_ntt_mult_scalar;
 
@@ -145,7 +152,7 @@ static void poly_ntt_mult_scalar(const POLY *lhs, const POLY *rhs, POLY *out)
             * (uint64_t)rhs->coeff[i]);
 }
 
-static void poly_ntt_scalar(POLY *p)
+void ossl_ml_dsa_poly_ntt_scalar(POLY *p)
 {
     int i, j, k;
     int step;
@@ -227,6 +234,18 @@ static void poly_ntt_inverse_avx2_wrapper(POLY *p)
 }
 #endif
 
+#if defined(OPENSSL_ML_DSA_AARCH64) && !defined(__AARCH64EB__)
+static void poly_ntt_armv8_wrapper(POLY *p)
+{
+    ossl_ml_dsa_poly_ntt_armv8(p->coeff);
+}
+
+static void poly_ntt_inverse_armv8_wrapper(POLY *p)
+{
+    ossl_ml_dsa_poly_ntt_inverse_armv8(p->coeff);
+}
+#endif
+
 /*
  * PPC64le wrapper functions.
  */
@@ -269,6 +288,13 @@ static void ml_dsa_ntt_init(void)
     }
 #endif
 
+#if defined(OPENSSL_ML_DSA_AARCH64) && !defined(__AARCH64EB__)
+    if (OPENSSL_armcap_P & ARMV7_NEON) {
+        poly_ntt_impl = poly_ntt_armv8_wrapper;
+        poly_ntt_inverse_impl = poly_ntt_inverse_armv8_wrapper;
+    }
+#endif
+
 #if defined(MLDSA_NTT_PPC_ASM)
     if (OPENSSL_ppccap_P & PPC_CRYPTO207) {
         poly_ntt_impl = poly_ntt_ppc64le_wrapper;
@@ -277,7 +303,15 @@ static void ml_dsa_ntt_init(void)
     }
 #endif
 
-#ifdef VX_COMPILER_SUPPORT_VEC128
+/*
+ * OPENSSL_ML_DSA_S390X is injected by the build system for all asm-enabled
+ * s390x targets and is the only guard needed here.  An additional
+ * defined(__s390x__) check is redundant — the define is never emitted for
+ * non-s390x targets — and has been observed to be absent in some clang
+ * cross-compilation environments, which would silently omit the dispatch
+ * block and break the VX fast-path.
+ */
+#if defined(OPENSSL_ML_DSA_S390X)
     if (S390X_VX_CAPABLE) {
         poly_ntt_impl = ossl_ml_dsa_poly_ntt_vec128;
         poly_ntt_inverse_impl = ossl_ml_dsa_poly_ntt_inverse_vec128;

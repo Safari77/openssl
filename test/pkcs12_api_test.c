@@ -10,8 +10,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <limits.h>
 
 #include "internal/nelem.h"
+#include "internal/safe_math.h"
 
 #include <openssl/pkcs12.h>
 #include <openssl/x509.h>
@@ -23,6 +25,8 @@
 
 static OSSL_LIB_CTX *testctx = NULL;
 static OSSL_PROVIDER *nullprov = NULL;
+
+OSSL_SAFE_MATH_SIGNED(int, int)
 
 static int test_null_args(void)
 {
@@ -60,11 +64,13 @@ static const char *in_pass = "";
 static int has_key = 0;
 static int has_cert = 0;
 static int has_ca = 0;
+static int version_pass = 1;
 static int expected_ca_count = -1;
 static const char *expected_cert_file = NULL;
 static const char *expected_ca_file = NULL;
 static const char *expected_key_file = NULL;
 static int mismatched_key_pass = 0;
+static int num_skeys = 0;
 
 static int changepass(PKCS12 *p12, EVP_PKEY *key, X509 *cert, STACK_OF(X509) *ca)
 {
@@ -121,6 +127,8 @@ static int pkcs12_parse_test(void)
         if (!TEST_ptr(p12))
             goto err;
 
+        if (!TEST_int_eq(PKCS12_check_version(p12), version_pass))
+            goto err;
         if (!TEST_true(PKCS12_parse(p12, in_pass, &key, &cert, &ca)))
             goto err;
 
@@ -383,6 +391,200 @@ err:
     return TEST_true(ret);
 }
 
+static int test_parse_ex_libctx(int idx)
+{
+    int ret = 0;
+    BIO *bio = NULL;
+    PKCS12 *p12 = NULL;
+    PKCS12_PARSE_CTX *ctx = NULL;
+    EVP_PKEY *key = NULL;
+    X509 *cert = NULL;
+    int prebound = (idx == 0);
+
+    if (in_file == NULL || !has_key || !has_cert || mismatched_key_pass)
+        return 1;
+
+    TEST_info("libctx propagation: %s decode", prebound ? "prebound" : "ordinary");
+
+    bio = BIO_new_file(in_file, "rb");
+    if (!TEST_ptr(bio))
+        goto err;
+
+    if (prebound) {
+        p12 = PKCS12_init_ex(NID_pkcs7_data, testctx, "provider=default");
+        if (!TEST_ptr(p12))
+            goto err;
+    }
+    if (!TEST_ptr(d2i_PKCS12_bio(bio, &p12)))
+        goto err;
+    BIO_free(bio);
+    bio = NULL;
+
+    if (!TEST_ptr(ctx = PKCS12_PARSE_CTX_new()))
+        goto err;
+    PKCS12_PARSE_CTX_set_pkey(ctx, &key);
+    PKCS12_PARSE_CTX_set_cert(ctx, &cert);
+
+    if (!TEST_true(PKCS12_parse_ex(p12, in_pass, ctx,
+            testctx, "provider=default")))
+        goto err;
+
+    if (!TEST_ptr(key) || !TEST_ptr(cert))
+        goto err;
+
+    ret = 1;
+
+err:
+    BIO_free(bio);
+    PKCS12_PARSE_CTX_free(ctx);
+    PKCS12_free(p12);
+    EVP_PKEY_free(key);
+    X509_free(cert);
+    return ret;
+}
+
+static int test_parse_ex_skey(void)
+{
+    PKCS12 *p12 = NULL;
+    PKCS12_PARSE_CTX *ctx = NULL;
+    EVP_PKEY *pkey = NULL;
+    X509 *cert = NULL;
+    STACK_OF(X509) *ca = NULL;
+    STACK_OF(EVP_SKEY) *skeys = NULL;
+    EVP_SKEY *skey = NULL;
+    const unsigned char *raw_key = NULL;
+    size_t raw_key_len = 0;
+    int ret = 0;
+
+    if (in_file == NULL || mismatched_key_pass)
+        return 1;
+
+    if (!TEST_ptr(p12 = PKCS12_load(in_file)))
+        goto err;
+
+    if (!TEST_ptr(ctx = PKCS12_PARSE_CTX_new()))
+        goto err;
+
+    PKCS12_PARSE_CTX_set_pkey(ctx, &pkey);
+    PKCS12_PARSE_CTX_set_cert(ctx, &cert);
+    PKCS12_PARSE_CTX_set_ca(ctx, &ca);
+    PKCS12_PARSE_CTX_set_skeys(ctx, &skeys);
+
+    if (!TEST_true(PKCS12_parse_ex(p12, in_pass, ctx,
+            testctx, "provider=default")))
+        goto err;
+
+    if ((has_key && !TEST_ptr(pkey)) || (!has_key && !TEST_ptr_null(pkey)))
+        goto err;
+    if ((has_cert && !TEST_ptr(cert)) || (!has_cert && !TEST_ptr_null(cert)))
+        goto err;
+    if (num_skeys > 0) {
+        if (!TEST_ptr(skeys)
+            || !TEST_int_eq(sk_EVP_SKEY_num(skeys), num_skeys))
+            goto err;
+    } else {
+        if (!TEST_ptr_null(skeys))
+            goto err;
+    }
+
+    if (num_skeys == 1 && skeys != NULL) {
+        skey = sk_EVP_SKEY_value(skeys, 0);
+        if (!TEST_ptr(skey))
+            goto err;
+        if (!TEST_true(EVP_SKEY_get0_raw_key(skey, &raw_key, &raw_key_len)))
+            goto err;
+        if (!TEST_size_t_eq(raw_key_len, 32))
+            goto err;
+        for (size_t i = 0; i < raw_key_len; i++) {
+            if (!TEST_uchar_eq(raw_key[i], 0x41))
+                goto err;
+        }
+        if (!TEST_str_eq(EVP_SKEY_get0_skeymgmt_name(skey), "AES"))
+            goto err;
+    }
+
+    ret = 1;
+
+err:
+    PKCS12_PARSE_CTX_free(ctx);
+    PKCS12_free(p12);
+    EVP_PKEY_free(pkey);
+    X509_free(cert);
+    OSSL_STACK_OF_X509_free(ca);
+    sk_EVP_SKEY_pop_free(skeys, EVP_SKEY_free);
+    return ret;
+}
+
+static int test_parse_ex_skey_libctx(int idx)
+{
+    PKCS12 *src = NULL, *p12 = NULL;
+    STACK_OF(PKCS7) *safes = NULL;
+    PKCS12_PARSE_CTX *ctx = NULL;
+    STACK_OF(EVP_SKEY) *skeys = NULL;
+    int ret = 0;
+
+    if (in_file == NULL || num_skeys == 0)
+        return 1;
+
+    if (!TEST_ptr(src = PKCS12_load(in_file))
+        || !TEST_ptr(safes = PKCS12_unpack_authsafes(src)))
+        goto err;
+
+    if (!TEST_ptr(p12 = PKCS12_init_ex(NID_pkcs7_data, testctx,
+                      idx < 2 ? "provider=missing" : "provider=default")))
+        goto err;
+
+    /* Omit the MAC so the test reaches decryption of the secret bag. */
+    if (!TEST_true(PKCS12_pack_authsafes(p12, safes))
+        || !TEST_ptr(ctx = PKCS12_PARSE_CTX_new()))
+        goto err;
+    PKCS12_PARSE_CTX_set_skeys(ctx, &skeys);
+
+    if (idx < 2) {
+        /* Neither NULL nor an empty query should use the stored query. */
+        if (!TEST_true(PKCS12_parse_ex(p12, in_pass, ctx,
+                testctx, idx == 0 ? NULL : ""))
+            || !TEST_ptr(skeys)
+            || !TEST_int_eq(sk_EVP_SKEY_num(skeys), num_skeys))
+            goto err;
+    } else {
+        /* The default library context contains only the null provider. */
+        if (!TEST_false(PKCS12_parse_ex(p12, in_pass, ctx,
+                NULL, idx == 2 ? NULL : "provider=default"))
+            || !TEST_ptr_null(skeys))
+            goto err;
+        ERR_clear_error();
+    }
+
+    ret = 1;
+err:
+    sk_EVP_SKEY_pop_free(skeys, EVP_SKEY_free);
+    PKCS12_PARSE_CTX_free(ctx);
+    sk_PKCS7_pop_free(safes, PKCS7_free);
+    PKCS12_free(p12);
+    PKCS12_free(src);
+    return ret;
+}
+
+static int pkcs12_check_version_test(void)
+{
+    int ret = 0;
+    PKCS12 *p12 = NULL;
+
+    if (in_file != NULL) {
+        p12 = PKCS12_load(in_file);
+        if (!TEST_ptr(p12))
+            goto err;
+
+        if (!TEST_int_eq(PKCS12_check_version(p12), version_pass))
+            goto err;
+    }
+    ret = 1;
+err:
+    PKCS12_free(p12);
+    return ret;
+}
+
 typedef enum OPTION_choice {
     OPT_ERR = -1,
     OPT_EOF = 0,
@@ -396,7 +598,9 @@ typedef enum OPTION_choice {
     OPT_EXPECTED_CA,
     OPT_EXPECTED_KEY,
     OPT_MISMATCHED_P12,
+    OPT_IN_NUM_SKEYS,
     OPT_LEGACY,
+    OPT_BAD_VERSION,
     OPT_TEST_ENUM
 } OPTION_CHOICE;
 
@@ -414,7 +618,9 @@ const OPTIONS *test_get_options(void)
         { "expected-ca", OPT_EXPECTED_CA, '<', "PEM file of expected CA certificates in order" },
         { "expected-key", OPT_EXPECTED_KEY, '<', "PEM file of expected private key" },
         { "mismatched-key-pass", OPT_MISMATCHED_P12, '-', "Input has key encrypted with a different password" },
+        { "num-skeys", OPT_IN_NUM_SKEYS, 'n', "Number of symmetric keys in the input file" },
         { "legacy", OPT_LEGACY, '-', "Test the legacy APIs" },
+        { "badversion", OPT_BAD_VERSION, '-', "Test is expected to fail the version info check" },
         { NULL }
     };
     return options;
@@ -430,11 +636,18 @@ static int test_PKCS12_set_pbmac1_pbkdf2_saltlen_zero(void)
 
     if (mismatched_key_pass)
         return TEST_skip("not applicable with mismatched key password");
+
     if (!TEST_ptr(p12 = PKCS12_load(in_file)))
         return 0;
     if (!TEST_true(PKCS12_parse(p12, in_pass, &key, &cert, &ca)))
         goto err;
     PKCS12_free(p12);
+    p12 = NULL;
+
+    if (key == NULL && cert == NULL && ca == NULL) {
+        ret = 1;
+        goto err;
+    }
 
     if (!TEST_ptr(p12 = PKCS12_create_ex2("pass", NULL, key, cert, ca,
                       NID_undef, NID_undef, 0, -1, 0,
@@ -460,11 +673,18 @@ static int test_PKCS12_set_pbmac1_pbkdf2_invalid_saltlen(void)
 
     if (mismatched_key_pass)
         return TEST_skip("not applicable with mismatched key password");
+
     if (!TEST_ptr(p12 = PKCS12_load(in_file)))
         return 0;
     if (!TEST_true(PKCS12_parse(p12, in_pass, &key, &cert, &ca)))
         goto err;
     PKCS12_free(p12);
+    p12 = NULL;
+
+    if (key == NULL && cert == NULL && ca == NULL) {
+        ret = 1;
+        goto err;
+    }
 
     if (!TEST_ptr(p12 = PKCS12_create_ex2("pass", NULL, key, cert, ca,
                       NID_undef, NID_undef, 0, -1, 0,
@@ -611,6 +831,108 @@ err:
     return ret;
 }
 
+/* (INT_MAX - 2) / 2 is the largest asclen that does not overflow asclen * 2 + 2. */
+static int test_asc2uni_overflow(void)
+{
+    unsigned char *result = NULL;
+    int unilen = 0;
+    int ret = 0;
+
+    result = OPENSSL_asc2uni("A", (INT_MAX - 2) / 2 + 1, &result, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+
+    result = OPENSSL_asc2uni("A", (INT_MAX - 2) / 2 + 2, &result, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+
+    result = OPENSSL_asc2uni("A", INT_MAX, &result, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+
+    result = OPENSSL_asc2uni("", 0, &result, &unilen);
+    if (!TEST_ptr(result))
+        goto err;
+    if (!TEST_int_eq(unilen, 2))
+        goto err;
+
+    ret = 1;
+err:
+    OPENSSL_free(result);
+    return ret;
+}
+
+static int test_asc2uni_outputs(void)
+{
+    unsigned char *result = NULL;
+    unsigned char *out = (unsigned char *)0x1;
+    int unilen = -12345;
+    int ret = 0;
+
+    result = OPENSSL_asc2uni("A", INT_MAX, &out, &unilen);
+    if (!TEST_ptr_null(result))
+        goto err;
+    if (!TEST_ptr_eq(out, (unsigned char *)0x1))
+        goto err;
+    if (!TEST_int_eq(unilen, -12345))
+        goto err;
+
+    result = OPENSSL_asc2uni("", 0, &result, &unilen);
+    if (!TEST_ptr(result))
+        goto err;
+    if (!TEST_int_eq(unilen, 2))
+        goto err;
+    if (!TEST_mem_eq(result, 2, "\0\0", 2))
+        goto err;
+
+    ret = 1;
+err:
+    OPENSSL_free(result);
+    return ret;
+}
+
+static int test_asc2uni_strlen(void)
+{
+    static const unsigned char expected[] = { 0x00, 0x41, 0x00, 0x42, 0x00, 0x00 };
+    unsigned char *result = NULL;
+    int unilen = 0;
+    int ret = 0;
+
+    result = OPENSSL_asc2uni("AB", -1, &result, &unilen);
+    if (!TEST_ptr(result))
+        goto err;
+    if (!TEST_int_eq(unilen, 6))
+        goto err;
+    if (!TEST_mem_eq(result, 6, expected, sizeof(expected)))
+        goto err;
+
+    ret = 1;
+err:
+    OPENSSL_free(result);
+    return ret;
+}
+
+/*
+ * A BMPString of that size (about 2 GB) is too large to allocate in a test, so
+ * this checks the arithmetic through the safe_math helpers instead.
+ */
+static int test_safe_math_asc2uni_boundary(void)
+{
+    int err = 0;
+    int ulen;
+    int max_valid = (INT_MAX - 2) / 2;
+
+    ulen = safe_add_int(safe_mul_int(max_valid, 2, &err), 2, &err);
+    if (!TEST_false(err))
+        return 0;
+    if (!TEST_int_eq(ulen, max_valid * 2 + 2))
+        return 0;
+
+    err = 0;
+    ulen = safe_add_int(safe_mul_int(max_valid + 1, 2, &err), 2, &err);
+    return TEST_true(err);
+}
+
 int setup_tests(void)
 {
     OPTION_CHOICE o;
@@ -649,6 +971,12 @@ int setup_tests(void)
         case OPT_MISMATCHED_P12:
             mismatched_key_pass = 1;
             break;
+        case OPT_IN_NUM_SKEYS:
+            num_skeys = opt_int_arg();
+            break;
+        case OPT_BAD_VERSION:
+            version_pass = 0;
+            break;
         case OPT_TEST_CASES:
             break;
         default:
@@ -662,16 +990,26 @@ int setup_tests(void)
         return 0;
     }
 
-    ADD_TEST(test_null_args);
-    ADD_TEST(pkcs12_parse_test);
-    ADD_ALL_TESTS(test_parse_combinations, 8);
-    ADD_ALL_TESTS(test_parse_cert_placement, 8);
-    ADD_TEST(test_parse_mismatched_key_password);
-    ADD_MFAIL_NO_CHECK_TEST(pkcs12_parse_mfail_test);
-    ADD_MFAIL_NO_CHECK_TEST(pkcs12_parse_existing_ca_mfail_test);
-    ADD_ALL_TESTS(pkcs12_create_ex2_test, 3);
-    ADD_TEST(test_PKCS12_set_pbmac1_pbkdf2_saltlen_zero);
-    ADD_TEST(test_PKCS12_set_pbmac1_pbkdf2_invalid_saltlen);
+    ADD_TEST(pkcs12_check_version_test);
+    if (version_pass) {
+        ADD_TEST(test_null_args);
+        ADD_TEST(pkcs12_parse_test);
+        ADD_ALL_TESTS(test_parse_combinations, 8);
+        ADD_ALL_TESTS(test_parse_cert_placement, 8);
+        ADD_TEST(test_parse_mismatched_key_password);
+        ADD_MFAIL_NO_CHECK_TEST(pkcs12_parse_mfail_test);
+        ADD_MFAIL_NO_CHECK_TEST(pkcs12_parse_existing_ca_mfail_test);
+        ADD_ALL_TESTS(pkcs12_create_ex2_test, 3);
+        ADD_TEST(test_PKCS12_set_pbmac1_pbkdf2_saltlen_zero);
+        ADD_TEST(test_PKCS12_set_pbmac1_pbkdf2_invalid_saltlen);
+        ADD_TEST(test_parse_ex_skey);
+        ADD_ALL_TESTS(test_parse_ex_libctx, 2);
+        ADD_ALL_TESTS(test_parse_ex_skey_libctx, 4);
+        ADD_TEST(test_asc2uni_overflow);
+        ADD_TEST(test_asc2uni_outputs);
+        ADD_TEST(test_asc2uni_strlen);
+        ADD_TEST(test_safe_math_asc2uni_boundary);
+    }
     return 1;
 }
 

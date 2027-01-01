@@ -712,7 +712,7 @@ static int qrx_validate_hdr_early(OSSL_QRX *qrx, RXE *rxe,
      * ID must match the one in that packet.
      */
     if (first_dcid != NULL) {
-        if (!ossl_assert(first_dcid->id_len < QUIC_MAX_CONN_ID_LEN)
+        if (!ossl_assert(first_dcid->id_len <= QUIC_MAX_CONN_ID_LEN)
             || !ossl_quic_conn_id_eq(first_dcid,
                 &rxe->hdr.dst_conn_id))
             return 0;
@@ -994,6 +994,7 @@ static int qrx_process_pkt(OSSL_QRX *qrx, QUIC_URXE *urxe,
     uint32_t pn_space, enc_level;
     OSSL_QRL_ENC_LEVEL *el = NULL;
     uint64_t rx_key_epoch = UINT64_MAX;
+    const unsigned char *token = NULL;
 
     /*
      * Get a free RXE. If we need to allocate a new one, use the packet length
@@ -1127,7 +1128,7 @@ static int qrx_process_pkt(OSSL_QRX *qrx, QUIC_URXE *urxe,
      * Relocate token buffer and fix pointer.
      */
     if (rxe->hdr.type == QUIC_PKT_TYPE_INITIAL) {
-        const unsigned char *token = rxe->hdr.token;
+        token = rxe->hdr.token;
 
         /*
          * This may change the value of rxe and change the value of the token
@@ -1161,6 +1162,12 @@ static int qrx_process_pkt(OSSL_QRX *qrx, QUIC_URXE *urxe,
                 0, 0, &rxe->hdr, NULL, NULL)
             != 1)
             goto malformed;
+        /*
+         * Restore the relocated token value here, since the above decode reset it
+         * to be within the packet
+         */
+        if (token != NULL)
+            rxe->hdr.token = token;
     }
 
     /* Validate header and decode PN. */

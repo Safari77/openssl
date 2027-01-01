@@ -394,6 +394,8 @@ void X509_STORE_CTX_set_depth(X509_STORE_CTX *ctx, int depth);
 #define X509_V_FLAG_OCSP_RESP_CHECK 0x400000
 /* Verify OCSP stapling responses for whole chain */
 #define X509_V_FLAG_OCSP_RESP_CHECK_ALL 0x800000
+/* Perform RFC 3779 path validation */
+#define X509_V_FLAG_RFC3779 0x1000000
 
 #define X509_VP_FLAG_DEFAULT 0x1
 #define X509_VP_FLAG_OVERWRITE 0x2
@@ -414,7 +416,10 @@ X509_OBJECT *X509_OBJECT_retrieve_by_subject(STACK_OF(X509_OBJECT) *h,
     const X509_NAME *name);
 X509_OBJECT *X509_OBJECT_retrieve_match(STACK_OF(X509_OBJECT) *h,
     X509_OBJECT *x);
+#ifndef OPENSSL_NO_DEPRECATED_4_2
+OSSL_DEPRECATEDIN_4_2_FOR("use X509_up_ref() or X509_CRL_up_ref() on the contained object")
 int X509_OBJECT_up_ref_count(X509_OBJECT *a);
+#endif
 X509_OBJECT *X509_OBJECT_new(void);
 void X509_OBJECT_free(X509_OBJECT *a);
 X509_LOOKUP_TYPE X509_OBJECT_get_type(const X509_OBJECT *a);

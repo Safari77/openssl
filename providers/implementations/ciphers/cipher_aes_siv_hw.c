@@ -13,6 +13,7 @@
  */
 #include "internal/deprecated.h"
 
+#include <openssl/proverr.h>
 #include "cipher_aes_siv.h"
 
 static void aes_siv_cleanup(void *vctx);
@@ -24,6 +25,10 @@ static int aes_siv_initkey(void *vctx, const unsigned char *key, size_t keylen)
     size_t klen = keylen / 2;
     OSSL_LIB_CTX *libctx = ctx->libctx;
     const char *propq = NULL;
+
+    /* no new key: start a new operation with the existing one */
+    if (key == NULL)
+        return ossl_siv128_init(sctx, NULL, 0, NULL, NULL, libctx, propq);
 
     EVP_CIPHER_free(ctx->cbc);
     EVP_CIPHER_free(ctx->ctr);
@@ -111,12 +116,28 @@ static int aes_siv_cipher(void *vctx, unsigned char *out,
     SIV128_CONTEXT *sctx = &ctx->siv;
 
     /* EncryptFinal or DecryptFinal */
-    if (in == NULL)
+    if (in == NULL) {
+        /*
+         * no payload update was seen: the EVP layer never forwards a
+         * zero-length update, so run the single crypto operation on an
+         * empty payload here -- RFC 5297 permits an empty plaintext
+         */
+        if (sctx->final_ret == -1 && sctx->crypto_ok == 1) {
+            if (ctx->enc)
+                ossl_siv128_encrypt(sctx, NULL, out, 0);
+            else
+                ossl_siv128_decrypt(sctx, NULL, out, 0);
+        }
         return ossl_siv128_finish(sctx) == 0;
+    }
 
-    /* Deal with associated data */
-    if (out == NULL)
-        return (ossl_siv128_aad(sctx, in, len) == 1);
+    if (out == NULL) {
+        if (sctx->final_ret == 0) {
+            ERR_raise(ERR_LIB_PROV, PROV_R_UPDATE_CALL_OUT_OF_ORDER);
+            return 0;
+        }
+        return ossl_siv128_aad(sctx, in, len) == 1;
+    }
 
     if (ctx->enc)
         return ossl_siv128_encrypt(sctx, in, out, len) > 0;

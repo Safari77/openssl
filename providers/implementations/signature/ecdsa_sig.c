@@ -481,7 +481,7 @@ static int ecdsa_verify_set_sig(void *vctx,
     PROV_ECDSA_CTX *ctx = (PROV_ECDSA_CTX *)vctx;
     OSSL_PARAM params[2];
 
-    params[0] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_SIGNATURE,
+    params[0] = OSSL_PARAM_construct_octet_string(OSSL_SIGNATURE_PARAM_signature,
         (unsigned char *)sig, siglen);
     params[1] = OSSL_PARAM_construct_end();
     return ecdsa_sigalg_set_ctx_params(ctx, params);
@@ -724,7 +724,8 @@ static int ecdsa_get_ctx_params(void *vctx, OSSL_PARAM *params)
         return 0;
 #endif
 
-    if (!OSSL_FIPS_IND_GET_CTX_FROM_PARAM(ctx, p.ind))
+    if (!OSSL_FIPS_IND_GET_CTX_FROM_PARAM_CONDITIONAL(ctx, p.ind,
+            ctx->verify_message))
         return 0;
     return 1;
 }

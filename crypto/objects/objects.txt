@@ -473,7 +473,7 @@ ms-corp 21 10	: ms-app-policies	: Microsoft Application Policies Extension
 !Cname idea-ofb64
 			: IDEA-OFB		: idea-ofb
 
-1 3 6 1 4 1 3029 1 2	: BF-CBC		: bf-cbc
+1 3 6 1 4 1 3029 1 1 2	: BF-CBC		: bf-cbc
 			: BF-ECB		: bf-ecb
 !Cname bf-cfb64
 			: BF-CFB		: bf-cfb
@@ -731,9 +731,9 @@ id-pkix-OCSP 4		: acceptableResponses	: Acceptable OCSP Responses
 id-pkix-OCSP 5		: noCheck		: OCSP No Check
 id-pkix-OCSP 6		: archiveCutoff		: OCSP Archive Cutoff
 id-pkix-OCSP 7		: serviceLocator	: OCSP Service Locator
-id-pkix-OCSP 8		: extendedStatus	: Extended OCSP Status
-id-pkix-OCSP 9		: valid
-id-pkix-OCSP 10		: path
+id-pkix-OCSP 8		: prefSigAlgs		: OCSP Preferred Signature Algorithms
+id-pkix-OCSP 9		: extendedRevoke	: OCSP Extended Revoked Definition
+id-pkix-OCSP 10		: stirTN		: OCSP STIR Telephone Number
 id-pkix-OCSP 11		: trustRoot		: Trust Root
 !global
 
@@ -1025,6 +1025,9 @@ id-smime-alg 8		: ZLIB			: zlib compression
 !Alias csor 2 16 840 1 101 3
 !Alias nistAlgorithms csor 4
 !Alias aes nistAlgorithms 1
+
+# Base AES OID (used by Java keytool for generic AES keys)
+nistAlgorithms 1	: id-aes
 
 aes 1			: AES-128-ECB		: aes-128-ecb
 aes 2			: AES-128-CBC		: aes-128-cbc

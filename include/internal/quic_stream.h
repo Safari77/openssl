@@ -199,6 +199,21 @@ int ossl_quic_sstream_mark_lost(QUIC_SSTREAM *qss,
  */
 int ossl_quic_sstream_mark_lost_fin(QUIC_SSTREAM *qss);
 
+/**
+ * @brief Gets the first unacknowledged range of stream data at or after an
+ * offset.
+ *
+ * (TX packetiser use.)
+ *
+ * @param qss   the send stream
+ * @param from  the offset to search from
+ * @param start receives the first offset of the range
+ * @param end   receives the last offset of the range, inclusive
+ * @returns 1 if such a range exists, or 0 otherwise
+ */
+int ossl_quic_sstream_get_first_unacked(QUIC_SSTREAM *qss, uint64_t from,
+    uint64_t *start, uint64_t *end);
+
 /*
  * (RX/ACKM use.) Marks a logical range of the send stream as having been
  * acknowledged, meaning that the storage for the data in that range of the
@@ -318,11 +333,9 @@ void ossl_quic_sstream_set_cleanse(QUIC_SSTREAM *qss, int cleanse);
  * controller and statistics module. They can be NULL for unit testing.
  * If they are non-NULL, the `rxfc` is called when receive stream data
  * is read by application. `statm` is queried for current rtt.
- * `rbuf_size` is the initial size of the ring buffer to be used
- * when ossl_quic_rstream_move_to_rbuf() is called.
  */
 QUIC_RSTREAM *ossl_quic_rstream_new(QUIC_RXFC *rxfc,
-    OSSL_STATM *statm, size_t rbuf_size);
+    OSSL_STATM *statm, QUIC_RSTREAM_QPARM *rsqp);
 
 /*
  * Frees a QUIC_RSTREAM and any associated storage.
@@ -330,10 +343,10 @@ QUIC_RSTREAM *ossl_quic_rstream_new(QUIC_RXFC *rxfc,
 void ossl_quic_rstream_free(QUIC_RSTREAM *qrs);
 
 /*
- * Adds received stream frame data to `qrs`. The `pkt_wrap` refcount is
- * incremented if the `data` is queued directly without copying.
- * It can be NULL for unit-testing purposes, i.e. if `data` is static or
- * never released before calling ossl_quic_rstream_free().
+ * Adds received stream frame data to `qrs`. `pkt` must be the packet
+ * carrying `data`; its refcount is incremented if the data is kept
+ * referenced on the packet rather than copied. `pkt` and `data` can
+ * be NULL only for an empty frame indicating `fin`.
  * The `offset` is the absolute offset of the data in the stream.
  * `data_len` can be 0 - can be useful for indicating `fin` for empty stream.
  * Or to indicate `fin` without any further data added to the stream.
@@ -378,8 +391,6 @@ int ossl_quic_rstream_available(QUIC_RSTREAM *qrs, size_t *avail, int *fin);
  * Returns 1 on success (including calls if no record is available, or
  * after end of the stream - in that case *fin will be set to 1 and
  * *rec_len to 0), 0 on error.
- * It is an error to call ossl_quic_rstream_get_record() multiple times
- * without calling ossl_quic_rstream_release_record() in between.
  */
 int ossl_quic_rstream_get_record(QUIC_RSTREAM *qrs,
     const unsigned char **record, size_t *rec_len,
@@ -394,35 +405,26 @@ int ossl_quic_rstream_get_record(QUIC_RSTREAM *qrs,
  * call to ossl_quic_rstream_get_record() is needed to obtain further
  * stream data.
  * Returns 1 on success, 0 on error.
- * It is an error to call ossl_quic_rstream_release_record() multiple
- * times without calling ossl_quic_rstream_get_record() in between.
  */
 int ossl_quic_rstream_release_record(QUIC_RSTREAM *qrs, size_t read_len);
-
-/*
- * Moves received frame data from decrypted packets to ring buffer.
- * This should be called when there are too many decrypted packets allocated.
- * Returns 1 on success, 0 when it was not possible to release all
- * referenced packets due to an insufficient size of the ring buffer.
- * Exception is the packet from the record returned previously by
- * ossl_quic_rstream_get_record() - that one will be always skipped.
- */
-int ossl_quic_rstream_move_to_rbuf(QUIC_RSTREAM *qrs);
-
-/*
- * Resizes the internal ring buffer to a new `rbuf_size` size.
- * Returns 1 on success, 0 on error.
- * Possible error conditions are an allocation failure, trying to resize
- * the ring buffer when ossl_quic_rstream_get_record() was called and
- * not yet released, or trying to resize the ring buffer to a smaller size
- * than currently occupied.
- */
-int ossl_quic_rstream_resize_rbuf(QUIC_RSTREAM *qrs, size_t rbuf_size);
 
 /*
  * Sets flag to cleanse the buffered data when user reads it.
  */
 void ossl_quic_rstream_set_cleanse(QUIC_RSTREAM *qrs, int cleanse);
+
+/*
+ * returns the number of stream chunks kept in rstream
+ */
+size_t ossl_quic_rstream_get_chunk_count(QUIC_RSTREAM *qrs);
+
+/*
+ * returns the number of stream ranges kept in rstream
+ */
+size_t ossl_quic_rstream_get_range_count(QUIC_RSTREAM *qrs);
+
+QUIC_RSTREAM_QPARM *ossl_quic_rstream_qparm_new(QUIC_CHANNEL *ch);
+void ossl_quic_rstream_qparm_destroy(QUIC_RSTREAM_QPARM *rsqp);
 #endif
 
 #endif

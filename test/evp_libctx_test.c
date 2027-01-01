@@ -347,7 +347,7 @@ err:
 
 static int test_cipher_reinit(int test_id)
 {
-    int ret = 0, diff, ccm, siv, no_null_key;
+    int ret = 0, diff, no_null_key;
     int out1_len = 0, out2_len = 0, out3_len = 0;
     EVP_CIPHER *cipher = NULL;
     EVP_CIPHER_CTX *ctx = NULL;
@@ -377,18 +377,18 @@ static int test_cipher_reinit(int test_id)
     };
     const char *name = sk_OPENSSL_STRING_value(cipher_names, test_id);
 
-    if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new()))
-        goto err;
-
     TEST_note("Fetching %s\n", name);
     if (!TEST_ptr(cipher = EVP_CIPHER_fetch(libctx, name, NULL)))
         goto err;
 
-    /* ccm fails on the second update - this matches OpenSSL 1_1_1 behaviour */
-    ccm = (EVP_CIPHER_get_mode(cipher) == EVP_CIPH_CCM_MODE);
+    if (fips_provider_version_match(libctx, "<4.2.0")
+        && EVP_CIPHER_get_mode(cipher) == EVP_CIPH_CCM_MODE) {
+        EVP_CIPHER_free(cipher);
+        return TEST_skip("CCM modes do not support reinit with old providers");
+    }
 
-    /* siv cannot be called with NULL key as the iv is irrelevant */
-    siv = (EVP_CIPHER_get_mode(cipher) == EVP_CIPH_SIV_MODE);
+    if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new()))
+        goto err;
 
     /*
      * Skip init call with a null key for RC4 as the stream cipher does not
@@ -403,25 +403,21 @@ static int test_cipher_reinit(int test_id)
     if (!TEST_true(EVP_EncryptInit_ex(ctx, cipher, NULL, key, iv))
         || !TEST_true(EVP_EncryptUpdate(ctx, out1, &out1_len, in, sizeof(in)))
         || !TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv))
-        || !TEST_int_eq(EVP_EncryptUpdate(ctx, out2, &out2_len, in, sizeof(in)),
-            ccm ? 0 : 1)
+        || !TEST_true(EVP_EncryptUpdate(ctx, out2, &out2_len, in, sizeof(in)))
         || (!no_null_key
             && (!TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, iv))
-                || !TEST_int_eq(EVP_EncryptUpdate(ctx, out3, &out3_len, in, sizeof(in)),
-                    ccm || siv ? 0 : 1))))
+                || !TEST_true(EVP_EncryptUpdate(ctx, out3, &out3_len, in, sizeof(in))))))
         goto err;
 
-    if (ccm == 0) {
-        if (diff) {
-            if (!TEST_mem_ne(out1, out1_len, out2, out2_len)
-                || !TEST_mem_ne(out1, out1_len, out3, out3_len)
-                || !TEST_mem_ne(out2, out2_len, out3, out3_len))
-                goto err;
-        } else {
-            if (!TEST_mem_eq(out1, out1_len, out2, out2_len)
-                || (!siv && !no_null_key && !TEST_mem_eq(out1, out1_len, out3, out3_len)))
-                goto err;
-        }
+    if (diff) {
+        if (!TEST_mem_ne(out1, out1_len, out2, out2_len)
+            || !TEST_mem_ne(out1, out1_len, out3, out3_len)
+            || !TEST_mem_ne(out2, out2_len, out3, out3_len))
+            goto err;
+    } else {
+        if (!TEST_mem_eq(out1, out1_len, out2, out2_len)
+            || (!no_null_key && !TEST_mem_eq(out1, out1_len, out3, out3_len)))
+            goto err;
     }
     ret = 1;
 err:
@@ -497,22 +493,14 @@ static int test_cipher_reinit_partialupdate(int test_id)
     if (!TEST_true(EVP_EncryptInit_ex(ctx, cipher, NULL, key, iv))
         || !TEST_true(EVP_EncryptUpdate(ctx, out1, &out1_len, in, in_len))
         || !TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv))
-        || !TEST_true(EVP_EncryptUpdate(ctx, out2, &out2_len, in, in_len)))
+        || !TEST_true(EVP_EncryptUpdate(ctx, out2, &out2_len, in, in_len))
+        || !TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, iv))
+        || !TEST_true(EVP_EncryptUpdate(ctx, out3, &out3_len, in, in_len))
+        || (EVP_CIPHER_get_iv_length(cipher) != 0
+            && (!TEST_mem_eq(out1, out1_len, out2, out2_len)
+                || !TEST_mem_eq(out1, out1_len, out3, out3_len))))
         goto err;
 
-    if (EVP_CIPHER_get_iv_length(cipher) != 0)
-        if (!TEST_mem_eq(out1, out1_len, out2, out2_len))
-            goto err;
-
-    if (EVP_CIPHER_get_mode(cipher) != EVP_CIPH_SIV_MODE) {
-        if (!TEST_true(EVP_EncryptInit_ex(ctx, NULL, NULL, NULL, iv))
-            || !TEST_true(EVP_EncryptUpdate(ctx, out3, &out3_len, in, in_len)))
-            goto err;
-
-        if (EVP_CIPHER_get_iv_length(cipher) != 0)
-            if (!TEST_mem_eq(out1, out1_len, out3, out3_len))
-                goto err;
-    }
     ret = 1;
 err:
     EVP_CIPHER_free(cipher);
@@ -627,6 +615,16 @@ static int kem_rsa_gen_recover(void)
             ret = 0;
     }
 
+    /* Test that providing a too short secretlen fails */
+    if (fips_provider_version_match(libctx, ">=4.2.0")) {
+        ctlen = sizeof(ct);
+        secretlen = 32;
+        if (!TEST_int_eq(EVP_PKEY_encapsulate(dctx, ct, &ctlen, secret,
+                             &secretlen),
+                0))
+            ret = 0;
+    }
+
     EVP_PKEY_free(pub);
     EVP_PKEY_free(priv);
     EVP_PKEY_CTX_free(rctx);
@@ -642,24 +640,44 @@ static int kem_rsa_gen_recover(void)
  */
 static int test_cipher_tdes_randkey(void)
 {
-    int ret;
+    int ret = 0;
     EVP_CIPHER_CTX *ctx = NULL;
     EVP_CIPHER *tdes_cipher = NULL, *aes_cipher = NULL;
     unsigned char key[24] = { 0 };
     OSSL_PARAM params[2];
     int check = 0;
+    int no_rand_key;
 
     params[0] = OSSL_PARAM_construct_int("encrypt-check", &check);
     params[1] = OSSL_PARAM_construct_end();
-    ret = TEST_ptr(aes_cipher = EVP_CIPHER_fetch(libctx, "AES-256-CBC", NULL))
-        && TEST_int_eq(EVP_CIPHER_get_flags(aes_cipher) & EVP_CIPH_RAND_KEY, 0)
-        && TEST_ptr(tdes_cipher = EVP_CIPHER_fetch(libctx, "DES-EDE3-CBC", NULL))
-        && TEST_int_ne(EVP_CIPHER_get_flags(tdes_cipher) & EVP_CIPH_RAND_KEY, 0)
-        && TEST_ptr(ctx = EVP_CIPHER_CTX_new())
-        && TEST_true(EVP_CipherInit_ex2(ctx, tdes_cipher, NULL, NULL, 1,
-            params))
-        && TEST_int_gt(EVP_CIPHER_CTX_rand_key(ctx, key), 0);
+    if (!TEST_ptr(aes_cipher = EVP_CIPHER_fetch(libctx, "AES-256-CBC", NULL))
+        || !TEST_int_eq(EVP_CIPHER_get_flags(aes_cipher) & EVP_CIPH_RAND_KEY, 0))
+        goto err;
 
+    if (!TEST_ptr(tdes_cipher = EVP_CIPHER_fetch(libctx, "DES-EDE3-CBC", NULL)))
+        goto err;
+
+    /*
+     * FIPS TDES ciphers don't support the RAND_KEY param from 3.5.11 in 3.5,
+     * 4.0.5 in 4.0 and 4.1.2 on.  Older FIPS providers still announce it.
+     */
+    no_rand_key = is_fips
+        && (fips_provider_version_match(libctx, ">=3.5.11 <3.6.0")
+            || fips_provider_version_match(libctx, ">=4.0.5 <4.1.0")
+            || fips_provider_version_ge(libctx, 4, 1, 2));
+    if (!TEST_int_eq(EVP_CIPHER_get_flags(tdes_cipher) & EVP_CIPH_RAND_KEY,
+            no_rand_key ? 0 : EVP_CIPH_RAND_KEY))
+        goto err;
+
+    if (!TEST_ptr(ctx = EVP_CIPHER_CTX_new())
+        || !TEST_true(EVP_CipherInit_ex2(ctx, tdes_cipher, NULL, NULL, 1,
+            params))
+        || !TEST_int_gt(EVP_CIPHER_CTX_rand_key(ctx, key), 0))
+        goto err;
+
+    ret = 1;
+
+err:
     EVP_CIPHER_CTX_free(ctx);
     EVP_CIPHER_free(tdes_cipher);
     EVP_CIPHER_free(aes_cipher);

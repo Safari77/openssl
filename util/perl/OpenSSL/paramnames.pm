@@ -14,6 +14,8 @@ use warnings;
 require Exporter;
 our @ISA = qw(Exporter);
 our @EXPORT_OK = qw(generate_public_macros
+                    generate_param_name_array
+                    generate_param_name_imports
                     produce_param_decoder
                     produce_param_decoder_with_count);
 
@@ -21,6 +23,7 @@ our $headers_included = 0;
 my $case_sensitive = 1;
 my $need_break = 0;
 my $invalid_param = "invalid param";
+my $default_indicator = "fips indicator";
 
 my %params = (
 # Well known parameter names that core passes to providers
@@ -175,7 +178,9 @@ my %params = (
     'OSSL_DIGEST_PARAM_XOF' =>          "xof",          # int, 0 or 1
     'OSSL_DIGEST_PARAM_ALGID_ABSENT' => "algid-absent", # int, 0 or 1
     'OSSL_DIGEST_PARAM_FUNCTION_NAME' =>    "function-name", # utf8 string
-    'OSSL_DIGEST_PARAM_CUSTOMIZATION' =>    "customization", # utf8 string
+    'OSSL_DIGEST_PARAM_CUSTOMIZATION' =>    "customization", # utf8 string or octet string
+    'OSSL_DIGEST_PARAM_DOMAIN_SEPARATOR' => "domain-separator", # uint
+    'OSSL_DIGEST_PARAM_FIPS_APPROVED_INDICATOR' => '*OSSL_ALG_PARAM_FIPS_APPROVED_INDICATOR',
     'OSSL_DIGEST_PARAM_PROPERTIES' => '*OSSL_ALG_PARAM_PROPERTIES',# utf8 string
 
 # external mu digest parameters
@@ -269,6 +274,23 @@ my %params = (
     'OSSL_KDF_PARAM_FIPS_KEY_CHECK' => '*OSSL_PKEY_PARAM_FIPS_KEY_CHECK',
     'OSSL_KDF_PARAM_FIPS_APPROVED_INDICATOR' => '*OSSL_ALG_PARAM_FIPS_APPROVED_INDICATOR',
 
+# Multi-key derivation parameters
+    'OSSL_KDF_PARAM_MAC_KEY_LEN' =>    "mac_key_len",             # size_t
+    'OSSL_KDF_PARAM_CIPHER_KEY_LEN' => "cipher_key_len",          # size_t
+    'OSSL_KDF_PARAM_IV_LEN' =>         "iv_len",                  # size_t
+
+# Multi-key derivation purpose strings (TLS 1.2)
+    'OSSL_KDF_PURPOSE_CLIENT_MAC_KEY' =>    "client_MAC_key",
+    'OSSL_KDF_PURPOSE_SERVER_MAC_KEY' =>    "server_MAC_key",
+    'OSSL_KDF_PURPOSE_CLIENT_CIPHER_KEY' => "client_cipher_key",
+    'OSSL_KDF_PURPOSE_SERVER_CIPHER_KEY' => "server_cipher_key",
+    'OSSL_KDF_PURPOSE_CLIENT_IV' =>         "client_iv",
+    'OSSL_KDF_PURPOSE_SERVER_IV' =>         "server_iv",
+
+# Multi-key derivation purpose strings (TLS 1.3)
+    'OSSL_KDF_PURPOSE_CLIENT_KEY' =>        "client_key",
+    'OSSL_KDF_PURPOSE_SERVER_KEY' =>        "server_key",
+
 # Known RAND names
     'OSSL_RAND_PARAM_STATE' =>                   "state",
     'OSSL_RAND_PARAM_STRENGTH' =>                "strength",
@@ -300,6 +322,8 @@ my %params = (
 # DRBG call back parameters
     'OSSL_DRBG_PARAM_ENTROPY_REQUIRED' =>        "entropy_required",
     'OSSL_DRBG_PARAM_PREDICTION_RESISTANCE' =>   "prediction_resistance",
+# Although the following two parameter names should be spelled differently
+# we cannot change them for backwards compatibility.
     'OSSL_DRBG_PARAM_MIN_LENGTH' =>              "minium_length",
     'OSSL_DRBG_PARAM_MAX_LENGTH' =>              "maxium_length",
     'OSSL_DRBG_PARAM_RANDOM_DATA' =>             "random_data",
@@ -682,25 +706,124 @@ sub output_endifdef {
     }
 }
 
-# Generate string based macros for public consumption
-sub generate_public_macros {
-    my @macros = ();
+# Run through the list of parameters and figure out where each name lies in
+# memory and what the total size of all the names (with nul terminators) is.
+sub calculate_name_offsets {
+    my %offsets = ();
+    my %name_positions = ();
+    my %resolved_names = ();
+    my $character_count = 0;
 
-    foreach my $name (keys %params) {
-        my $val = $params{$name};
-        my $def = '# define ' . $name . ' ';
+    foreach my $name (sort keys %params) {
+        my $param_text = $params{$name};
 
-        if (substr($val, 0, 1) eq '*') {
-            $def .= substr($val, 1);
-        } else {
-            $def .= '"' . $val . '"';
+        # Dereference any chains
+        while (substr($param_text, 0, 1) eq '*') {
+            $param_text = $params{substr($param_text, 1)};
         }
-        push(@macros, $def)
+
+        $resolved_names{$name} = $param_text;
     }
-    return join("\n", sort @macros);
+
+    # Store longer names first so shorter names can share their suffixes.
+    foreach my $name (sort {
+        length($resolved_names{$b}) <=> length($resolved_names{$a})
+            || $a cmp $b
+    } keys %params) {
+        my $param_text = $resolved_names{$name};
+
+        # Assume we're creating a new record
+        my %offset = (
+            name => $name,
+            text => $param_text,
+            position => $character_count,
+            dup => 0
+        );
+        if (defined $name_positions{$param_text}) {
+            $offset{"position"} = $name_positions{$param_text};
+            $offset{"dup"} = 1;
+        } else {
+            # Check if the string exists as a suffix of another existing string.
+            # This is a brute force implementation, if it becomes an issue
+            # something more elegant should be implemented.
+            for my $i (0 .. length($param_text)) {
+                $name_positions{substr($param_text, $i)} //= $character_count + $i;
+            }
+            $character_count += length($param_text) + 1;
+        }
+        $offsets{$name} = \%offset;
+    }
+    return $character_count, %offsets;
+}
+
+# Keep the namespace uppercase and use lowercase for the parameter identifier.
+sub parameter_name_symbol {
+    my $name = shift;
+
+    $name =~ s/^(.+_PARAM_|OSSL_KDF_PURPOSE_|OSSL_CAPABILITY_TLS_(?:GROUP|SIGALG)_|OSSL_LIBSSL_RECORD_LAYER_)(.+)$/$1 . lc($2)/e
+        or die "Unknown parameter name namespace: $name";
+    return $name;
+}
+
+# Generate literal names and pointers into private storage. Only pointer-sized
+# objects are exported, so the backing array can grow without copy truncation.
+sub generate_public_macros {
+    my @macros;
+    my @declarations = ('/* Parameter names in shared private storage. */');
+
+    foreach my $name (sort keys %params) {
+        my $val = $params{$name};
+        my $symbol = parameter_name_symbol($name);
+        my $literal = substr($val, 0, 1) eq '*' ? substr($val, 1) : '"' . $val . '"';
+
+        push @macros, "# define $name $literal";
+        push @declarations, "OSSL_PARAM_NAME_EXTERN const char *const $symbol;";
+    }
+    return join("\n", @macros, '', @declarations);
+}
+
+# Generate the array declaration and initializer.
+sub generate_param_name_array {
+    my @name_text = ();
+    my ($total, %position_info) = calculate_name_offsets();
+
+    foreach my $name (sort {
+        $position_info{$a}{'position'} <=> $position_info{$b}{'position'}
+            || $a cmp $b
+    } keys %params) {
+        my $val = $position_info{$name}{'text'};
+        my $text = '';
+
+        if ($position_info{$name}{'dup'} == 0) {
+            $text = sprintf "    /* %4d */ ", $position_info{$name}{'position'};
+            foreach my $ch (split('', $val)) {
+                $text .= "'" . $ch . "', ";
+            }
+            push(@name_text, $text . "'\\0',");
+        }
+    }
+    return join("\n",
+                "static const char ossl_parameter_names_storage[$total] = {",
+                @name_text,
+                '};',
+                '',
+                map {
+                    sprintf 'const char *const %s = ossl_parameter_names_storage + %d;',
+                        parameter_name_symbol($_), $position_info{$_}{position}
+                } sort keys %params);
+}
+
+# A Windows static library supplies the import-address slots used by clients
+# compiled with the same declarations as DLL clients.
+sub generate_param_name_imports {
+    return join("\n", map {
+        "extern const char *const *const OSSL_PARAM_NAME_IMPORT($_);\n"
+        . "const char *const *const OSSL_PARAM_NAME_IMPORT($_) = &$_;"
+    } (map { parameter_name_symbol($_) } sort keys %params));
 }
 
 sub trie_matched {
+  my $macro = shift;
   my $with_count = shift;
   my $field = shift;
   my $num = shift;
@@ -708,10 +831,15 @@ sub trie_matched {
   my $indent1 = shift;
   my $indent2 = shift;
 
+  printf "%s/* %s */\n", $indent1, $macro;
+  printf "%s:\n", lc($macro);
   if ($field eq $invalid_param) {
     printf "%sERR_raise_data(ERR_LIB_PROV, ERR_R_UNSUPPORTED,\n", $indent1;
     printf "%s               \"param %%s is unsupported\", s);\n", $indent1;
     printf "%sreturn 0;\n", $indent1;
+  } elsif ($field eq $default_indicator) {
+    printf "%sif (!OSSL_PARAM_set_int((OSSL_PARAM *)p, 1))\n", $indent1;
+    printf "%sreturn 0;\n", $indent2;
   } elsif (defined($num)) {
     printf "%sif (ossl_unlikely(r->num_%s >= %s)) {\n", $indent1, $field, $num;
     printf "%sERR_raise_data(ERR_LIB_PROV, PROV_R_TOO_MANY_RECORDS,\n", $indent2;
@@ -723,7 +851,7 @@ sub trie_matched {
   } else {
     printf "%sif (ossl_unlikely(r->%s != NULL)) {\n", $indent1, $field;
     if (defined $dup && $dup eq 'first') {
-      printf "%sbreak;\n", $indent2;
+      printf "%scontinue;\n", $indent2;
     } else {
       printf "%sERR_raise_data(ERR_LIB_PROV, PROV_R_REPEATED_PARAMETER,\n", $indent2;
       printf "%s               \"param %%s is repeated\", s);\n", $indent2;
@@ -764,8 +892,7 @@ sub generate_decoder_from_trie {
                 if ($suf ne $trieref->{'suffix'});
         }
         print ")) {\n";
-        printf "%s/* %s */\n", $indent1, $trieref->{'name'};
-        trie_matched($with_count, $field, $num, $dup, $indent1, $indent2);
+        trie_matched($trieref->{'name'}, $with_count, $field, $num, $dup, $indent1, $indent2);
         printf "%s}\n", $indent0;
 
         # If this is at the top level and it's conditional, we have to
@@ -788,7 +915,7 @@ sub generate_decoder_from_trie {
             printf "%sbreak;\n", $indent1;
             printf "%scase '\\0':\n", $indent0;
             output_ifdef($ifdefs->{$field});
-            trie_matched($with_count, $field, $num, $dup, $indent1, $indent2);
+            trie_matched($trieref->{'val'}, $with_count, $field, $num, $dup, $indent1, $indent2);
             output_endifdef($ifdefs->{$field});
         } else {
             printf "%sbreak;\n", $indent1;
@@ -812,7 +939,6 @@ sub generate_trie {
     my @keys = @_;
     my %trie;
     my $nodes = 0;
-    my $chars = 0;
 
     foreach my $name (sort @keys) {
         my $val = $params{$name};
@@ -824,7 +950,6 @@ sub generate_trie {
         }
         my $cursor = \%trie;
 
-        $chars += length($val);
         for my $i (0 .. length($val) - 1) {
             my $c = substr($val, $i, 1);
 
@@ -871,8 +996,8 @@ sub locate_long_endings {
 }
 
 sub output_param_decoder {
-    my ($with_count, $decoder_name_base, @params) = @_;
-    my @keys = ();
+    my ($with_count, $decoder_name_base, @param_list) = @_;
+    my (undef, %position_info) = calculate_name_offsets();
     my %prms = ();
     my %concat_num = ();
     my %process_dup = ();
@@ -883,27 +1008,30 @@ sub output_param_decoder {
         print "/* Machine generated by util/perl/OpenSSL/paramnames.pm */\n";
         # IWYU
         print "#include <string.h>\n";
+        print "#include <openssl/core_names.h>\n";
         print "#include <openssl/params.h>\n";
         print "#include <openssl/e_os2.h>\n";
         print "#include \"internal/common.h\"\n";
         print "#include \"prov/proverr.h\"\n";
         print "\n";
     }
-    print "/* Machine generated */\n";
     # Output gettable param array
     printf "#ifndef %s_list\n", $decoder_name_base;
     printf "static ossl_unused const OSSL_PARAM %s_list[] = {\n", $decoder_name_base;
-    for (my $i = 0; $i <= $#params; $i++) {
-        my $pname = $params[$i][0];
-        my $pident = $params[$i][1];
-        my $ptype = $params[$i][2];
-        my $pnum = $params[$i][3];
+    for (my $i = 0; $i <= $#param_list; $i++) {
+        my $pname = $param_list[$i][0];
+        my $pident = $param_list[$i][1];
+        my $ptype = $param_list[$i][2];
+        my $pnum = $param_list[$i][3];
 
         $prms{$pname} = $pident;
 
         if ($pident eq $invalid_param) {
             # Skip error cases in parameter list
             next;
+        } elsif ($pident eq $default_indicator) {
+            # These are only relevant for the FIPS provider
+            $ifdefs{$pident} = ' defined(FIPS_MODULE)';
         }
         if (defined $pnum) {
             if ($pnum eq 'hidden') {
@@ -938,13 +1066,15 @@ sub output_param_decoder {
     printf "#ifndef %s_st\n", $decoder_name_base;
     printf "struct %s_st {\n", $decoder_name_base;
     my %done_prms = ();
+    my $have_struct_field = 0;
     foreach my $pident (sort values %prms) {
-        if ($pident eq $invalid_param) {
-            # Skip error cases in structure
+        if ($pident eq $invalid_param || $pident eq $default_indicator) {
+            # Skip error cases and default indicators in structure
             next;
         }
         if (not defined $done_prms{$pident}) {
             $done_prms{$pident} = 1;
+            $have_struct_field = 1;
             output_ifdef($ifdefs{$pident});
             if (defined($concat_num{$pident})) {
                 printf "    OSSL_PARAM *%s[%s];\n", $pident, $concat_num{$pident};
@@ -960,6 +1090,7 @@ sub output_param_decoder {
             output_endifdef($ifdefs{$pident});
         }
     }
+    print "    int dummy; /* unused */\n" unless $have_struct_field;
     print "};\n#endif\n\n";
 
     # Output param decoder
@@ -975,11 +1106,34 @@ sub output_param_decoder {
     print "    *count = 0;\n" if $with_count;
     print "    memset(r, 0, sizeof(*r));\n";
     print "    if (p != NULL)\n";
-    print "        for (; (s = p->key) != NULL; p++)\n";
+    print "        for (; (s = p->key) != NULL; p++) {\n";
+    print "            if (OSSL_PARAM_is_internal_name(s))\n";
+    print "                switch (\n";
+    foreach my $macro (sort keys %prms) {
+        my $field = $prms{$macro};
+
+        output_ifdef($ifdefs{$field});
+        printf "                    s == %s ? %d :\n", parameter_name_symbol($macro), $position_info{$macro}{position};
+        output_endifdef($ifdefs{$field});
+    }
+    print "                    -1) {\n";
+    print "                default:\n";
+    print "                    break;\n";
+    foreach my $macro (sort keys %prms) {
+        my $field = $prms{$macro};
+
+        output_ifdef($ifdefs{$field});
+        printf "                case %d:\n", $position_info{$macro}{'position'};
+        printf "                    goto %s;\n", lc($macro);
+        output_endifdef($ifdefs{$field});
+    }
+    print "                }\n";
+
     generate_decoder_from_trie($with_count, 0, \%t, \%prms, \%concat_num, \%process_dup, \%ifdefs);
+    print "        }\n";
     print "    return 1;\n";
-    print "}\n#endif\n";
-    print "/* End of machine generated */";
+    print "}\n";
+    print "#endif\n";
 }
 
 sub produce_param_decoder {

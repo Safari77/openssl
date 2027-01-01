@@ -32,6 +32,8 @@ void ossl_ffc_params_cleanup(FFC_PARAMS *params)
     ossl_public_bn_free(params->q);
     ossl_public_bn_free(params->g);
     ossl_public_bn_free(params->j);
+    OPENSSL_free(params->mdname);
+    OPENSSL_free(params->mdprops);
     ossl_public_param_free(params->seed, params->seedlen);
 
     ossl_ffc_params_init(params);
@@ -123,10 +125,20 @@ void ossl_ffc_params_enable_flags(FFC_PARAMS *params, unsigned int flags,
         params->flags &= ~flags;
 }
 
-void ossl_ffc_set_digest(FFC_PARAMS *params, const char *alg, const char *props)
+int ossl_ffc_set_digest(FFC_PARAMS *params, const char *alg, const char *props)
 {
-    params->mdname = alg;
-    params->mdprops = props;
+    OPENSSL_free(params->mdname);
+    OPENSSL_free(params->mdprops);
+    params->mdname = OPENSSL_strdup(alg);
+    params->mdprops = OPENSSL_strdup(props);
+    if ((alg != NULL && params->mdname == NULL)
+        || (props != NULL && params->mdprops == NULL)) {
+        OPENSSL_free(params->mdname);
+        OPENSSL_free(params->mdprops);
+        params->mdname = params->mdprops = NULL;
+        return 0;
+    }
+    return 1;
 }
 
 int ossl_ffc_params_set_validate_params(FFC_PARAMS *params,
@@ -173,6 +185,18 @@ static int ffc_bn_cpy(BIGNUM **dst, const BIGNUM *src)
 
 int ossl_ffc_params_copy(FFC_PARAMS *dst, const FFC_PARAMS *src)
 {
+    OPENSSL_free(dst->mdname);
+    OPENSSL_free(dst->mdprops);
+
+    dst->mdname = OPENSSL_strdup(src->mdname);
+    dst->mdprops = OPENSSL_strdup(src->mdprops);
+
+    if ((src->mdname != NULL && dst->mdname == NULL)
+        || (src->mdprops != NULL && dst->mdprops == NULL)) {
+        ossl_ffc_params_cleanup(dst);
+        return 0;
+    }
+
     if (!ffc_bn_cpy(&dst->p, src->p)
         || !ffc_bn_cpy(&dst->g, src->g)
         || !ffc_bn_cpy(&dst->q, src->q)
@@ -181,8 +205,6 @@ int ossl_ffc_params_copy(FFC_PARAMS *dst, const FFC_PARAMS *src)
         return 0;
     }
 
-    dst->mdname = src->mdname;
-    dst->mdprops = src->mdprops;
     ossl_public_param_free(dst->seed, dst->seedlen);
     dst->seedlen = src->seedlen;
     if (src->seed != NULL) {
@@ -217,29 +239,29 @@ int ossl_ffc_params_todata(const FFC_PARAMS *ffc, OSSL_PARAM_BLD *bld,
 
 #define PP(f) (pp == NULL ? NULL : pp->f)
     if (ffc->p != NULL
-        && !ossl_param_build_set_bn(bld, PP(p), OSSL_PKEY_PARAM_FFC_P, ffc->p))
+        && !ossl_param_build_set_bn(bld, PP(p), OSSL_PKEY_PARAM_ffc_p, ffc->p))
         return 0;
     if (ffc->q != NULL
-        && !ossl_param_build_set_bn(bld, PP(q), OSSL_PKEY_PARAM_FFC_Q, ffc->q))
+        && !ossl_param_build_set_bn(bld, PP(q), OSSL_PKEY_PARAM_ffc_q, ffc->q))
         return 0;
     if (ffc->g != NULL
-        && !ossl_param_build_set_bn(bld, PP(g), OSSL_PKEY_PARAM_FFC_G, ffc->g))
+        && !ossl_param_build_set_bn(bld, PP(g), OSSL_PKEY_PARAM_ffc_g, ffc->g))
         return 0;
     if (ffc->j != NULL
         && !ossl_param_build_set_bn(bld, PP(cofactor),
-            OSSL_PKEY_PARAM_FFC_COFACTOR, ffc->j))
+            OSSL_PKEY_PARAM_ffc_cofactor, ffc->j))
         return 0;
-    if (!ossl_param_build_set_int(bld, PP(g_index), OSSL_PKEY_PARAM_FFC_GINDEX,
+    if (!ossl_param_build_set_int(bld, PP(g_index), OSSL_PKEY_PARAM_ffc_gindex,
             ffc->gindex))
         return 0;
-    if (!ossl_param_build_set_int(bld, PP(p_counter), OSSL_PKEY_PARAM_FFC_PCOUNTER,
+    if (!ossl_param_build_set_int(bld, PP(p_counter), OSSL_PKEY_PARAM_ffc_pcounter,
             ffc->pcounter))
         return 0;
-    if (!ossl_param_build_set_int(bld, PP(h), OSSL_PKEY_PARAM_FFC_H, ffc->h))
+    if (!ossl_param_build_set_int(bld, PP(h), OSSL_PKEY_PARAM_ffc_h, ffc->h))
         return 0;
     if (ffc->seed != NULL
         && !ossl_param_build_set_octet_string(bld, PP(seed),
-            OSSL_PKEY_PARAM_FFC_SEED,
+            OSSL_PKEY_PARAM_ffc_seed,
             ffc->seed, ffc->seedlen))
         return 0;
     if (ffc->nid != NID_undef) {
@@ -248,32 +270,32 @@ int ossl_ffc_params_todata(const FFC_PARAMS *ffc, OSSL_PARAM_BLD *bld,
 
         if (name == NULL
             || !ossl_param_build_set_utf8_string(bld, PP(group_name),
-                OSSL_PKEY_PARAM_GROUP_NAME,
+                OSSL_PKEY_PARAM_group_name,
                 name))
             return 0;
     }
     test_flags = ((ffc->flags & FFC_PARAM_FLAG_VALIDATE_PQ) != 0);
     if (!ossl_param_build_set_int(bld, PP(validate_pq),
-            OSSL_PKEY_PARAM_FFC_VALIDATE_PQ, test_flags))
+            OSSL_PKEY_PARAM_ffc_validate_pq, test_flags))
         return 0;
     test_flags = ((ffc->flags & FFC_PARAM_FLAG_VALIDATE_G) != 0);
     if (!ossl_param_build_set_int(bld, PP(validate_g),
-            OSSL_PKEY_PARAM_FFC_VALIDATE_G, test_flags))
+            OSSL_PKEY_PARAM_ffc_validate_g, test_flags))
         return 0;
     test_flags = ((ffc->flags & FFC_PARAM_FLAG_VALIDATE_LEGACY) != 0);
     if (!ossl_param_build_set_int(bld, PP(validate_legacy),
-            OSSL_PKEY_PARAM_FFC_VALIDATE_LEGACY,
+            OSSL_PKEY_PARAM_ffc_validate_legacy,
             test_flags))
         return 0;
 
     if (ffc->mdname != NULL
         && !ossl_param_build_set_utf8_string(bld, PP(digest),
-            OSSL_PKEY_PARAM_FFC_DIGEST,
+            OSSL_PKEY_PARAM_ffc_digest,
             ffc->mdname))
         return 0;
     if (ffc->mdprops != NULL
         && !ossl_param_build_set_utf8_string(bld, PP(propq),
-            OSSL_PKEY_PARAM_FFC_DIGEST_PROPS,
+            OSSL_PKEY_PARAM_ffc_digest_props,
             ffc->mdprops))
         return 0;
 #undef PP

@@ -13,7 +13,7 @@ use warnings;
 use POSIX;
 use File::Spec::Functions qw/catfile/;
 use File::Compare qw/compare_text compare/;
-use OpenSSL::Test qw/:DEFAULT srctop_dir srctop_file bldtop_dir bldtop_file with data_file slurp_file/;
+use OpenSSL::Test qw/:DEFAULT srctop_dir srctop_file bldtop_dir bldtop_file with data_file slurp_file app_fails/;
 
 use OpenSSL::Test::Utils;
 
@@ -56,7 +56,22 @@ my ($no_des, $no_dh, $no_dsa, $no_ec, $no_ec2m, $no_rc2, $no_zlib)
 
 $no_rc2 = 1 if disabled("legacy");
 
-plan tests => 43;
+plan tests => 44;
+
+subtest "CMS operation option validation" => sub {
+    plan tests => 5;
+
+    app_fails("cms", "Reject conflicting operation options",
+        qr/Cannot use -digest_create together with -data_create/,
+        "-data_create", "-digest_create", "-in", $smcont, "-outform", "PEM");
+    app_fails("cms", "Reject conflicting operation options in reverse order",
+        qr/Cannot use -data_create together with -digest_create/,
+        "-digest_create", "-data_create", "-in", $smcont, "-outform", "PEM");
+
+    ok(run(app(["openssl", "cms", "-data_create", "-data_create",
+                "-in", $smcont, "-outform", "PEM"], stdout => 0)),
+        "Accept a repeated operation option");
+};
 
 ok(run(test(["pkcs7_test", srctop_file("test", "certs", "servercert.pem"),
              srctop_file("test", "certs", "serverkey.pem")])), "test pkcs7");
@@ -1075,9 +1090,7 @@ subtest "CMS parse authenticatedData authAttrs and unauthAttrs\n" => sub {
 
     # BouncyCastle authenticatedData (HMAC-SHA256, KEK) carrying both an
     # authenticated and an unauthenticated attribute. Per RFC 5652 these are
-    # SET OF Attribute, so with the CMS_AuthenticatedData template fixed to use
-    # X509_ATTRIBUTE they are rendered as attributes (object:/set:) rather than
-    # as an X509_ALGOR (algorithm:/parameter:) they were misparsed into before.
+    # SET OF Attribute, and are rendered as attributes (object:/set:).
     my $exit = 0;
     my $dump = join "\n",
                run(app(["openssl", "cms", @defaultprov, "-cmsout", "-noout",
@@ -1850,13 +1863,14 @@ subtest "PWRI missing keyDerivationAlgorithm regression" => sub {
 };
 
 subtest "sign and verify with multiple keys and -verify_partial" => sub {
-    plan tests => 9;
+    plan tests => 10;
 
     my $smrsa2 = catfile($smdir, "smrsa2.pem");
     my $sig1 = "sig1.cms";
     my $out1 = "out1.txt";
     my $sig2 = "sig2.cms";
     my $out2 = "out2.txt";
+    my $signers = "signers.pem";
 
     ok(run(app(['openssl', 'cms',
                 @defaultprov,
@@ -1900,9 +1914,14 @@ subtest "sign and verify with multiple keys and -verify_partial" => sub {
                 '-verify', '-in', $sig2, '-inform', 'DER',
                 '-CAfile', $smrsa1, '-partial_chain',
                 '-verify_partial',
+                '-signer', $signers,
                 '-out', $out2,
                ])),
        "verify two signatures with only rsa1");
+    # only the certificate of the verified signature may be written out
+    is(scalar(grep { /^-----BEGIN CERTIFICATE-----/ }
+              do { open(my $fh, '<', $signers) or die; <$fh> }), 1,
+       "only the verified signer is output");
 
     # because the smrsa2 signature can be verified, overall verification succeeds
     ok(run(app(['openssl', 'cms',

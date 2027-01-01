@@ -12,13 +12,17 @@
 #include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/obj_mac.h>
 #include <openssl/params.h>
 #include <openssl/proverr.h>
 #include <openssl/rand.h>
 #include "prov/implementations.h"
+#include "prov/names.h"
 #include "prov/mlx_kem.h"
 #include "prov/provider_ctx.h"
 #include "prov/providercommon.h"
+#include "providers/implementations/kem/mlx_kem.inc"
+#include "internal/usdt.h"
 
 static OSSL_FUNC_kem_newctx_fn mlx_kem_newctx;
 static OSSL_FUNC_kem_freectx_fn mlx_kem_freectx;
@@ -28,6 +32,10 @@ static OSSL_FUNC_kem_decapsulate_init_fn mlx_kem_decapsulate_init;
 static OSSL_FUNC_kem_decapsulate_fn mlx_kem_decapsulate;
 static OSSL_FUNC_kem_set_ctx_params_fn mlx_kem_set_ctx_params;
 static OSSL_FUNC_kem_settable_ctx_params_fn mlx_kem_settable_ctx_params;
+#ifdef FIPS_MODULE
+static OSSL_FUNC_kem_get_ctx_params_fn mlx_kem_get_ctx_params;
+static OSSL_FUNC_kem_gettable_ctx_params_fn mlx_kem_gettable_ctx_params;
+#endif
 
 typedef struct {
     OSSL_LIB_CTX *libctx;
@@ -103,6 +111,33 @@ mlx_kem_set_ctx_params(void *vctx, const OSSL_PARAM params[])
     return 1;
 }
 
+#ifdef FIPS_MODULE
+static const OSSL_PARAM *mlx_kem_gettable_ctx_params(ossl_unused void *vctx,
+    ossl_unused void *provctx)
+{
+    return mlx_kem_get_ctx_params_list;
+}
+
+static int mlx_kem_get_ctx_params(void *vctx, OSSL_PARAM params[])
+{
+    PROV_MLX_KEM_CTX *ctx = vctx;
+    struct mlx_kem_get_ctx_params_st p;
+    int approved;
+
+    if (ctx == NULL || !mlx_kem_get_ctx_params_decoder(params, &p))
+        return 0;
+
+    if (p.ind != NULL) {
+        if (ctx->key == NULL || ctx->key->xinfo == NULL)
+            return 0;
+        approved = strcmp(ctx->key->xinfo->algorithm_name, SN_X448) != 0;
+        if (!OSSL_PARAM_set_int(p.ind, approved))
+            return 0;
+    }
+    return 1;
+}
+#endif
+
 static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
     unsigned char *shsec, size_t *slen)
 {
@@ -168,6 +203,7 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
     cbuf = ctext + ml_kem_slot * key->xinfo->pubkey_bytes;
     sbuf = shsec + ml_kem_slot * key->xinfo->shsec_bytes;
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->mkey, key->propq);
+    OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
         || EVP_PKEY_encapsulate_init(ctx, NULL) <= 0
         || EVP_PKEY_encapsulate(ctx, cbuf, &encap_clen, sbuf, &encap_slen) <= 0)
@@ -184,6 +220,7 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
             key->minfo->algorithm_name, (unsigned long)encap_slen);
         goto end;
     }
+    OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
 
     /*-
@@ -203,10 +240,11 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
     cbuf = ctext + (1 - ml_kem_slot) * key->minfo->ctext_bytes;
     encap_clen = key->xinfo->pubkey_bytes;
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
+    OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
         || EVP_PKEY_keygen_init(ctx) <= 0
         || EVP_PKEY_keygen(ctx, &xkey) <= 0
-        || EVP_PKEY_get_octet_string_param(xkey, OSSL_PKEY_PARAM_ENCODED_PUBLIC_KEY,
+        || EVP_PKEY_get_octet_string_param(xkey, OSSL_PKEY_PARAM_encoded_public_key,
                cbuf, encap_clen, &encap_clen)
             <= 0)
         goto end;
@@ -216,12 +254,14 @@ static int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
             key->xinfo->algorithm_name, (unsigned long)encap_clen);
         goto end;
     }
+    OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
 
     /* Derive the ECDH shared secret */
     encap_slen = key->xinfo->shsec_bytes;
     sbuf = shsec + (1 - ml_kem_slot) * ML_KEM_SHARED_SECRET_BYTES;
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, xkey, key->propq);
+    OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
         || EVP_PKEY_derive_init(ctx) <= 0
         || EVP_PKEY_derive_set_peer(ctx, key->xkey) <= 0
@@ -241,6 +281,7 @@ end:
         OPENSSL_cleanse(shsec,
             ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes);
     EVP_PKEY_free(xkey);
+    OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
     return ret;
 }
@@ -293,6 +334,7 @@ static int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
     cbuf = ctext + ml_kem_slot * key->xinfo->pubkey_bytes;
     sbuf = shsec + ml_kem_slot * key->xinfo->shsec_bytes;
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->mkey, key->propq);
+    OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
         || EVP_PKEY_decapsulate_init(ctx, NULL) <= 0
         || EVP_PKEY_decapsulate(ctx, sbuf, &decap_slen, cbuf, decap_clen) <= 0)
@@ -303,6 +345,7 @@ static int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
             key->minfo->algorithm_name, (unsigned long)decap_slen);
         goto end;
     }
+    OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
 
     /* ECDH decapsulation */
@@ -311,6 +354,7 @@ static int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
     cbuf = ctext + (1 - ml_kem_slot) * key->minfo->ctext_bytes;
     sbuf = shsec + (1 - ml_kem_slot) * ML_KEM_SHARED_SECRET_BYTES;
     ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
+    OSSL_USDT_new_child(vctx, ctx);
     if (ctx == NULL
         || (xkey = EVP_PKEY_new()) == NULL
         || EVP_PKEY_copy_parameters(xkey, key->xkey) <= 0
@@ -332,6 +376,7 @@ end:
     if (ret == 0)
         OPENSSL_cleanse(shsec,
             ML_KEM_SHARED_SECRET_BYTES + key->xinfo->shsec_bytes);
+    OSSL_USDT_release_context(ctx);
     EVP_PKEY_CTX_free(ctx);
     EVP_PKEY_free(xkey);
     return ret;
@@ -346,5 +391,10 @@ const OSSL_DISPATCH ossl_mlx_kem_asym_kem_functions[] = {
     { OSSL_FUNC_KEM_FREECTX, (OSSL_FUNC)mlx_kem_freectx },
     { OSSL_FUNC_KEM_SET_CTX_PARAMS, (OSSL_FUNC)mlx_kem_set_ctx_params },
     { OSSL_FUNC_KEM_SETTABLE_CTX_PARAMS, (OSSL_FUNC)mlx_kem_settable_ctx_params },
+#ifdef FIPS_MODULE
+    { OSSL_FUNC_KEM_GET_CTX_PARAMS, (OSSL_FUNC)mlx_kem_get_ctx_params },
+    { OSSL_FUNC_KEM_GETTABLE_CTX_PARAMS,
+        (OSSL_FUNC)mlx_kem_gettable_ctx_params },
+#endif
     OSSL_DISPATCH_END
 };

@@ -154,3 +154,16 @@
    fun:gcm_cipher_internal
    ...
 }
+{
+   false_positive_conditional_check
+   Memcheck:Cond
+   fun:ERR_raise_data_int*
+   fun:gcm_cipher_internal
+   ...
+}
+{
+   asn1_string_poison_test_intentional_terminator_read
+   Memcheck:Addr1
+   fun:strlen
+   obj:*/asn1_string_poison_test
+}
